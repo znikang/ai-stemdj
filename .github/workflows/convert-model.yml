@@ -34,8 +34,9 @@ jobs:
           test -s /tmp/models/htdemucs.onnx
       - name: Verify against PyTorch
         run: python .github/scripts/verify_onnx.py /tmp/models/htdemucs.onnx
-      - name: Split into 8 parts (NPU compiles each part separately)
-        run: python .github/scripts/split_onnx.py /tmp/models/htdemucs.onnx /tmp/models 8
+      - name: Split into 16 parts (NPU compiles each part separately)
+        run: |
+          python .github/scripts/split_onnx.py /tmp/models/htdemucs.onnx /tmp/models 16
       - name: Tiny NPU check model
         run: python .github/scripts/make_tiny_onnx.py /tmp/models/tiny_npu_check.onnx
       - name: Publish as release "models"
@@ -44,5 +45,6 @@ jobs:
         run: |
           gh release view models >/dev/null 2>&1 || \
             gh release create models --title "Models" --notes "htdemucs.onnx exported from facebookresearch/demucs (MIT) via sevagh/demucs.onnx"
+          gh release delete-asset models htdemucs.part8.onnx --yes 2>/dev/null || true  # old 8-part names are reused/extended
           gh release upload models /tmp/models/htdemucs.onnx /tmp/models/tiny_npu_check.onnx \
             /tmp/models/htdemucs_parts.txt /tmp/models/htdemucs.part*.onnx --clobber

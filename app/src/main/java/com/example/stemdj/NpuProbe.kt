@@ -87,6 +87,10 @@ object NpuProber {
     /** Returns the probe report; first line starts with "RESULT" ("RESULT crash" if the process died). */
     suspend fun probe(context: Context, config: String, timeoutMs: Long = 10 * 60_000L): String =
         withContext(Dispatchers.Main) {
+            // The previous probe process schedules its own exit right after
+            // replying. Binding before it is gone would run this probe inside
+            // it and get it killed mid-way ("reason 2"), so wait until it's gone.
+            awaitNoProbeProcess(context)
             val result = CompletableDeferred<String>()
             val replies = Messenger(Handler(Looper.getMainLooper()) { msg ->
                 if (msg.what == NpuProbeService.MSG_RESULT) {
@@ -132,6 +136,23 @@ object NpuProber {
                 report
             }
         }
+
+    private fun probePids(context: Context): List<Int> {
+        val am = context.getSystemService(android.app.ActivityManager::class.java)
+        return am.runningAppProcesses?.filter { it.processName.endsWith(":npuprobe") }?.map { it.pid } ?: emptyList()
+    }
+
+    private suspend fun awaitNoProbeProcess(context: Context) {
+        repeat(30) {  // up to 3 s for it to exit by itself
+            if (probePids(context).isEmpty()) return
+            delay(100)
+        }
+        killProbeProcess(context)
+        repeat(30) {
+            if (probePids(context).isEmpty()) return
+            delay(100)
+        }
+    }
 
     /** A hung probe (e.g. NPU compile that never finishes) is killed so the next one starts fresh. */
     private fun killProbeProcess(context: Context) {
