@@ -76,7 +76,8 @@ object CrashReporter {
         }
 
         if (sb.isEmpty()) return null
-        sb.append("\n裝置：${Build.MANUFACTURER} ${Build.MODEL}\n")
+        sb.append("\n版本：${(ctx.applicationContext as? StemDJApp)?.versionLabel ?: "?"}\n")
+        sb.append("裝置：${Build.MANUFACTURER} ${Build.MODEL}\n")
         sb.append("Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})，${Build.SUPPORTED_ABIS.firstOrNull()}\n")
         val am = ctx.getSystemService(ActivityManager::class.java)
         val mem = ActivityManager.MemoryInfo().also { am.getMemoryInfo(it) }

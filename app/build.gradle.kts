@@ -46,8 +46,11 @@ android {
         applicationId = "com.example.stemdj"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        // CI build number + commit, shown in the app and in crash/NPU reports.
+        val runNumber = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1
+        val commit = System.getenv("GITHUB_SHA")?.take(7) ?: "local"
+        versionCode = runNumber
+        versionName = "build $runNumber ($commit)"
 
         ndk {
             // arm64 = real phones, x86_64 = emulator

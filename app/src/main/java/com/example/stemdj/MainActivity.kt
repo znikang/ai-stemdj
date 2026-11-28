@@ -148,6 +148,11 @@ fun DjScreen(vm: DjViewModel = viewModel()) {
             Modifier.fillMaxSize().padding(padding).padding(12.dp).verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            Text(
+                "StemDJ · ${(context.applicationContext as StemDJApp).versionLabel}",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
             EngineSelector(state.engine, vm::setEngine)
             state.decks.forEachIndexed { i, deck ->
                 DeckCard(i, deck, state.engine, vm, onImport = { pickers[i].launch(arrayOf("audio/*")) })
@@ -259,7 +264,11 @@ private fun NpuInfo(info: String) {
             color = if (npuOn) Color(0xFF30A46C) else MaterialTheme.colorScheme.error,
             modifier = Modifier.weight(1f),
         )
-        TextButton(onClick = { clipboard.setText(AnnotatedString(info)) }) { Text("複製診斷") }
+        val version = StemDJApp.instance.versionLabel
+        val device = "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}, Android ${android.os.Build.VERSION.RELEASE}"
+        TextButton(onClick = { clipboard.setText(AnnotatedString("版本：$version\n裝置：$device\n$info")) }) {
+            Text("複製診斷")
+        }
     }
 }
 

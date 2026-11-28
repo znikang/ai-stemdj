@@ -17,6 +17,11 @@ class StemDJApp : Application() {
         NativeBridge.setPaths(native, qnnCache.path, applicationInfo.nativeLibraryDir)
     }
 
+    /** e.g. "build 16 (a1b2c3d)" */
+    val versionLabel: String by lazy {
+        runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull() ?: "?"
+    }
+
     companion object {
         lateinit var instance: StemDJApp
             private set
