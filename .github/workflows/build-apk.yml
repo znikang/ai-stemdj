@@ -99,7 +99,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        api-level: [36, 34]  # 36 = Android 16 (e.g. Galaxy Z Fold 8)
+        api-level: [37, 36, 34]  # Galaxy Z Fold 8 runs Android 17 (API 37)
     steps:
       - uses: actions/checkout@v5
 

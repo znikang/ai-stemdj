@@ -12,6 +12,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -75,9 +76,14 @@ class SeparationService : Service() {
             return START_NOT_STICKY
         }
         // Must call startForeground promptly after startForegroundService().
-        goForeground(buildNotification("準備中…", 0f))
+        val foreground = goForeground(buildNotification("準備中…", 0f))
         val uri = intent?.data
         val key = intent?.getStringExtra(EXTRA_KEY)
+        if (!foreground) {
+            key?.let { SeparationStatus.set(it, SepState.Failed("系統不允許背景分軌服務")) }
+            if (pending.get() == 0) stopSelf(startId)
+            return START_NOT_STICKY
+        }
         if (uri == null || key == null) {
             if (pending.get() == 0) stopSelf(startId)
             return START_NOT_STICKY
@@ -158,13 +164,31 @@ class SeparationService : Service() {
         super.onDestroy()
     }
 
-    private fun goForeground(n: Notification) {
-        val type = when {
-            Build.VERSION.SDK_INT >= 35 -> ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING
-            Build.VERSION.SDK_INT >= 29 -> ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-            else -> 0
+    /**
+     * Returns false if the system refused every foreground-service type.
+     *
+     * dataSync is tried first: mediaProcessing was rejected as "type none" on
+     * Android 16/17 (Galaxy Z Fold 8) and crashed the app. Any refusal is
+     * caught so the job fails gracefully instead of taking the app down.
+     */
+    private fun goForeground(n: Notification): Boolean {
+        val types = when {
+            Build.VERSION.SDK_INT >= 35 -> listOf(
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING,
+            )
+            Build.VERSION.SDK_INT >= 29 -> listOf(ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            else -> listOf(0)
         }
-        ServiceCompat.startForeground(this, NOTIFICATION_ID, n, type)
+        for (type in types) {
+            try {
+                ServiceCompat.startForeground(this, NOTIFICATION_ID, n, type)
+                return true
+            } catch (e: RuntimeException) {
+                Log.w("StemDJ", "startForeground(type=$type) refused", e)
+            }
+        }
+        return false
     }
 
     private fun createChannel() {
