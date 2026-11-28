@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <chrono>
 #include <memory>
 #include <mutex>
@@ -32,11 +33,14 @@ struct Native {
     // Engine 1: ONNX Runtime (demucs.onnx). Only one model is kept in memory.
     std::unique_ptr<DemucsBackend> demucs;
     std::unique_ptr<OnnxBackend> onnx;
+    bool onnxWantsNpu = false;
+    std::string cacheDir;
     std::atomic<bool> cancel{false};
 };
 
 constexpr int kEngineDemucsCpp = 0;
 constexpr int kEngineOnnx = 1;
+constexpr int kEngineNpu = 2;  // ONNX Runtime + QNN (Hexagon NPU), CPU fallback
 
 int workerCores(int cores) { return cores > 3 ? cores - 2 : 1; }
 
@@ -109,16 +113,25 @@ FN(jstring, loadModel)(JNIEnv* env, jobject, jlong h, jint engine, jstring path)
     const int cores = static_cast<int>(std::thread::hardware_concurrency());
     std::string err;
     try {
-        if (engine == kEngineOnnx) {
+        if (engine == kEngineOnnx || engine == kEngineNpu) {
+            const bool npu = engine == kEngineNpu;
             n->demucs.reset();
-            if (n->onnx && n->onnx->isLoaded()) return nullptr;
-            LOGI("loadModel[onnx]: %s", p.c_str());
+            if (n->onnx && n->onnx->isLoaded() && n->onnxWantsNpu == npu) return nullptr;
+            n->onnx.reset();  // free the previous session before building a new one
+            LOGI("loadModel[%s]: %s", npu ? "npu" : "onnx", p.c_str());
+            OnnxOptions o;
+            o.intraOpThreads = workerCores(cores);
+            o.useNpu = npu;
+            o.cacheDir = n->cacheDir;
             auto b = std::make_unique<OnnxBackend>();
-            if (!b->load(p, workerCores(cores), &err)) {
+            const bool ok = b->load(p, o, &err);
+            LOGI("onnx load report:\n%s", b->diagnostics().c_str());
+            if (!ok) {
                 LOGE("loadModel[onnx] failed: %s", err.c_str());
                 return env->NewStringUTF(("ONNX 模型載入失敗: " + err).c_str());
             }
             n->onnx = std::move(b);
+            n->onnxWantsNpu = npu;
         } else {
             n->onnx.reset();
             if (n->demucs && n->demucs->isLoaded()) return nullptr;
@@ -146,11 +159,11 @@ FN(jstring, separate)(JNIEnv* env, jobject, jlong h, jint engine, jstring inWav,
     const int cores = static_cast<int>(std::thread::hardware_concurrency());
     SeparateOptions opt;
     SeparatorBackend* backend = nullptr;
-    if (engine == kEngineOnnx) {
+    if (engine == kEngineOnnx || engine == kEngineNpu) {
         if (!n->onnx || !n->onnx->isLoaded()) return env->NewStringUTF("model not loaded");
         backend = n->onnx.get();
         opt.threads = 1;  // ORT already uses all worker cores inside each run
-        LOGI("separate[onnx]: start, %d cores", cores);
+        LOGI("separate[onnx%s]: start, %d cores", n->onnx->npuActive() ? "+npu" : "", cores);
     } else {
         if (!n->demucs || !n->demucs->isLoaded()) return env->NewStringUTF("model not loaded");
         backend = n->demucs.get();
@@ -190,6 +203,25 @@ FN(jstring, separate)(JNIEnv* env, jobject, jlong h, jint engine, jstring inWav,
     } catch (const std::exception& e) {
         return env->NewStringUTF(e.what());
     }
+}
+
+// Where to cache compiled NPU graphs, and where the QNN skel libraries live
+// (the Hexagon DSP loads them via ADSP_LIBRARY_PATH).
+FN(void, setPaths)(JNIEnv* env, jobject, jlong h, jstring cacheDir, jstring nativeLibDir) {
+    Native* n = N(h);
+    n->cacheDir = str(env, cacheDir);
+    const std::string adsp = str(env, nativeLibDir) +
+                             ";/system/lib/rfsa/adsp;/system/vendor/lib/rfsa/adsp;/dsp";
+    setenv("ADSP_LIBRARY_PATH", adsp.c_str(), 1);
+}
+
+// Report of the last ONNX model load (NPU status etc.), or "" if none.
+FN(jstring, engineInfo)(JNIEnv* env, jobject, jlong h) {
+    Native* n = N(h);
+    std::lock_guard<std::mutex> g(n->sepMutex);
+    std::string s;
+    if (n->onnx) s = (n->onnx->npuActive() ? "NPU 啟用\n" : "CPU\n") + n->onnx->diagnostics();
+    return env->NewStringUTF(s.c_str());
 }
 
 FN(void, cancelSeparation)(JNIEnv*, jobject, jlong h) { N(h)->cancel = true; }

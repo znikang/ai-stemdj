@@ -33,7 +33,7 @@ import java.util.concurrent.atomic.AtomicInteger
 
 sealed interface SepState {
     data class Running(val stage: String, val progress: Float) : SepState
-    data class Done(val seconds: Float) : SepState
+    data class Done(val seconds: Float, val engineInfo: String = "") : SepState
     data class Failed(val message: String) : SepState
 }
 
@@ -122,9 +122,10 @@ class SeparationService : Service() {
         }
 
         try {
-            report("載入模型", 0f)
+            report(if (job.engine == Engine.NPU) "NPU 準備模型（第一次要編譯，可能需要幾分鐘）" else "載入模型", 0f)
             val model = repo.ensureModel(job.engine)
             NativeBridge.loadModel(app.native, job.engine.id, model.path)?.let { error(it) }
+            val engineInfo = if (job.engine == Engine.DEMUCS_CPP) "" else NativeBridge.engineInfo(app.native)
 
             AudioDecoder.decodeToWav(this, job.uri, inputWav, { cancelRequested.get() }) { p ->
                 report("解碼", 0.05f * p)
@@ -136,7 +137,7 @@ class SeparationService : Service() {
                 report("分軌中", 0.05f + 0.95f * p)
             })
             when (err) {
-                null -> SeparationStatus.set(job.key, SepState.Done((SystemClock.elapsedRealtime() - t0) / 1000f))
+                null -> SeparationStatus.set(job.key, SepState.Done((SystemClock.elapsedRealtime() - t0) / 1000f, engineInfo))
                 "cancelled" -> SeparationStatus.set(job.key, SepState.Failed("已取消"))
                 else -> SeparationStatus.set(job.key, SepState.Failed(err))
             }

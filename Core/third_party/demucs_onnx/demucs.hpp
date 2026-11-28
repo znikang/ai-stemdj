@@ -25,7 +25,7 @@ const int TIME_BRANCH_LEN_IN = 343980;
 struct demucs_model {
     std::unique_ptr<Ort::Session> sess;        // Smart pointer to allow "empty" state
     int nb_sources = 0;
-    Ort::Env env{ORT_LOGGING_LEVEL_ERROR, "demucs_onnx"}; // Persistent environment
+    Ort::Env env{nullptr};  // assigned by OnnxBackend (custom logger) before load_model
     std::vector<std::string> input_names;      // Persistent input names
     std::vector<std::string> output_names;     // Persistent output names
 

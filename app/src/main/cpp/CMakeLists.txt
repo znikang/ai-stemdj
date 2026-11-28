@@ -30,14 +30,20 @@ target_compile_definitions(demucs PRIVATE NDEBUG)  # Eigen bounds checks off: bi
 target_link_options(demucs PUBLIC -fopenmp -static-openmp)
 
 # ---------------------------------------------------------------- ONNX Runtime
-# Headers + libonnxruntime.so come from the official Android AAR on Maven
-# Central (same version as the Gradle dependency that packages the .so).
-set(ORT_VERSION 1.20.0)
-set(ORT_DIR ${CMAKE_BINARY_DIR}/onnxruntime-android-${ORT_VERSION})
+# Headers + libonnxruntime.so from the official AARs on Maven Central:
+# arm64 uses the QNN build (Snapdragon NPU), x86_64 (emulator) the plain one.
+# Keep ORT_VERSION in sync with app/build.gradle.kts (which packages the .so).
+set(ORT_VERSION 1.29.0)
+if(ANDROID_ABI STREQUAL "arm64-v8a")
+    set(ORT_ARTIFACT onnxruntime-android-qnn)
+else()
+    set(ORT_ARTIFACT onnxruntime-android)
+endif()
+set(ORT_DIR ${CMAKE_BINARY_DIR}/${ORT_ARTIFACT}-${ORT_VERSION})
 if(NOT EXISTS ${ORT_DIR}/headers/onnxruntime_cxx_api.h)
-    set(ORT_AAR ${CMAKE_BINARY_DIR}/onnxruntime-android-${ORT_VERSION}.aar)
+    set(ORT_AAR ${CMAKE_BINARY_DIR}/${ORT_ARTIFACT}-${ORT_VERSION}.aar)
     file(DOWNLOAD
-        https://repo1.maven.org/maven2/com/microsoft/onnxruntime/onnxruntime-android/${ORT_VERSION}/onnxruntime-android-${ORT_VERSION}.aar
+        https://repo1.maven.org/maven2/com/microsoft/onnxruntime/${ORT_ARTIFACT}/${ORT_VERSION}/${ORT_ARTIFACT}-${ORT_VERSION}.aar
         ${ORT_AAR} STATUS ORT_DL_STATUS TLS_VERIFY ON)
     list(GET ORT_DL_STATUS 0 ORT_DL_CODE)
     if(NOT ORT_DL_CODE EQUAL 0)

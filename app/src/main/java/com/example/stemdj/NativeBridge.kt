@@ -24,6 +24,10 @@ object NativeBridge {
     /** @return null on success, otherwise an error message ("cancelled" if cancelled). */
     external fun separate(handle: Long, engine: Int, inWav: String, outDir: String, listener: ProgressListener?): String?
     external fun cancelSeparation(handle: Long)
+    /** Cache dir for compiled NPU graphs + native lib dir (QNN skel libs for the DSP). */
+    external fun setPaths(handle: Long, cacheDir: String, nativeLibDir: String)
+    /** Report of the last ONNX model load: first line "NPU 啟用" or "CPU", then details. */
+    external fun engineInfo(handle: Long): String
 
     // --- decks ---
     /** Blocking file read. @return null on success, otherwise an error message. */

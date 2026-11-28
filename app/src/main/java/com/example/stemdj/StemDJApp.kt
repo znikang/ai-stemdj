@@ -13,6 +13,8 @@ class StemDJApp : Application() {
         instance = this
         CrashReporter.install(this)
         repo = StemRepository(this)
+        val qnnCache = java.io.File(filesDir, "qnn").apply { mkdirs() }
+        NativeBridge.setPaths(native, qnnCache.path, applicationInfo.nativeLibraryDir)
     }
 
     companion object {

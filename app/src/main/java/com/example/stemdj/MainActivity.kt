@@ -174,8 +174,19 @@ private fun EngineSelector(current: Engine, onSelect: (Engine) -> Unit) {
             Text("分軌引擎", style = MaterialTheme.typography.titleSmall)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 for (e in Engine.entries) {
-                    FilterChip(selected = e == current, onClick = { onSelect(e) }, label = { Text(e.label) })
+                    FilterChip(
+                        selected = e == current, onClick = { onSelect(e) }, enabled = e.available,
+                        label = { Text(e.label) },
+                    )
                 }
+            }
+            if (!Engine.NPU.available) {
+                Text("這支手機不是 Snapdragon，無法使用 NPU。", style = MaterialTheme.typography.bodySmall)
+            } else if (current == Engine.NPU) {
+                Text(
+                    "NPU 第一次會先編譯模型（可能要幾分鐘），之後就快了；不支援的部分會自動用 CPU 算。",
+                    style = MaterialTheme.typography.bodySmall,
+                )
             }
             Text(
                 "新匯入的歌會用選取的引擎分軌；兩個引擎的結果分開快取，可以互相比較。",
@@ -229,10 +240,26 @@ private fun DeckCard(index: Int, d: DeckUi, current: Engine, vm: DjViewModel, on
                             }
                         }
                     }
+                    if (d.engine == Engine.NPU && d.engineInfo.isNotEmpty()) NpuInfo(d.engineInfo)
                     DeckControls(index, d, vm)
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun NpuInfo(info: String) {
+    val clipboard = LocalClipboardManager.current
+    val npuOn = info.startsWith("NPU")
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(
+            if (npuOn) "✓ NPU 已啟用" else "✗ NPU 無法使用，這次改用 CPU",
+            style = MaterialTheme.typography.bodySmall,
+            color = if (npuOn) Color(0xFF30A46C) else MaterialTheme.colorScheme.error,
+            modifier = Modifier.weight(1f),
+        )
+        TextButton(onClick = { clipboard.setText(AnnotatedString(info)) }) { Text("複製診斷") }
     }
 }
 

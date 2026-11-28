@@ -1,6 +1,6 @@
 // SeparatorBackend running htdemucs through ONNX Runtime (sevagh/demucs.onnx).
-// STFT/iSTFT happen in C++, only the network runs in ORT, which uses heavily
-// optimised CPU kernels (MLAS/NEON) and can later target NPUs.
+// STFT/iSTFT happen in C++, only the network runs in ORT: on the CPU (MLAS
+// kernels) or, with useNpu, on a Snapdragon Hexagon NPU via the QNN EP.
 #pragma once
 
 #include <memory>
@@ -11,18 +11,31 @@
 
 namespace stemdj {
 
+struct OnnxOptions {
+    int intraOpThreads = 1;  // ORT threads inside one run (CPU nodes)
+    // No CPU memory arena / memory-pattern preallocation: the default arena
+    // peaked at ~5.3 GB on htdemucs (2.8 GB without), killing the app on phones.
+    bool lowMemory = true;
+    // Try the QNN execution provider (Hexagon NPU, fp16). Falls back to the
+    // CPU if QNN is unavailable or fails. Unsupported nodes run on the CPU.
+    bool useNpu = false;
+    // Where the compiled NPU graph is cached (first compile can take minutes).
+    std::string cacheDir;
+};
+
 class OnnxBackend : public SeparatorBackend {
 public:
     OnnxBackend();
     ~OnnxBackend() override;
 
-    // intraOpThreads: threads ORT uses inside one inference call.
-    // lowMemory: no CPU memory arena / memory-pattern preallocation. The
-    // default arena grows by doubling and peaked at ~5.3 GB on htdemucs,
-    // which gets the app killed on phones.
+    bool load(const std::string& modelPath, const OnnxOptions& options, std::string* error = nullptr);
+    // Back-compat helper (CPU).
     bool load(const std::string& modelPath, int intraOpThreads, std::string* error = nullptr,
               bool lowMemory = true);
+
     bool isLoaded() const;
+    bool npuActive() const;           // true if the session runs with the QNN EP
+    std::string diagnostics() const;  // human-readable load report (NPU status, ORT notes)
 
     int numStems() const override;
     void process(const float* left, const float* right, int64_t n, float* out,

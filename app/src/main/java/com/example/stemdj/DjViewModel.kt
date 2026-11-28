@@ -20,6 +20,7 @@ data class DeckUi(
     val uri: Uri? = null,
     val engine: Engine? = null,       // engine that produced the loaded stems
     val sepSeconds: Float? = null,    // separation time, null = loaded from cache
+    val engineInfo: String = "",      // ONNX/NPU load report of the separation
     val status: DeckStatus = DeckStatus.Empty,
     val stage: String = "",
     val progress: Float = 0f,
@@ -44,7 +45,9 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
 
     private val h = (app as StemDJApp).native
     private val repo = (app as StemDJApp).repo
-    private val _state = MutableStateFlow(DjUiState(engine = Settings.engine(app)))
+    private val _state = MutableStateFlow(
+        DjUiState(engine = Settings.engine(app).let { if (it.available) it else Engine.ONNX })
+    )
     val state: StateFlow<DjUiState> = _state
 
     init {
@@ -71,7 +74,10 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
                     val engine = deck.engine ?: continue
                     when (val s = states[StemRepository.statusKey(key, engine)]) {
                         is SepState.Running -> updateDeck(d) { it.copy(stage = s.stage, progress = s.progress) }
-                        is SepState.Done -> loadDeck(d, key, engine, s.seconds)
+                        is SepState.Done -> {
+                            updateDeck(d) { it.copy(engineInfo = s.engineInfo) }
+                            loadDeck(d, key, engine, s.seconds)
+                        }
                         is SepState.Failed -> updateDeck(d) { it.copy(status = DeckStatus.Error, error = s.message) }
                         null -> {}
                     }
@@ -81,6 +87,7 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun setEngine(e: Engine) {
+        if (!e.available) return
         Settings.setEngine(getApplication(), e)
         _state.update { it.copy(engine = e) }
     }

@@ -11,7 +11,7 @@ permissions:
 env:
   MODEL_URL: https://huggingface.co/datasets/Retrobear/demucs.cpp/resolve/main/ggml-model-htdemucs-4s-f16.bin
   DEMUCS_COMMIT: 4edae497a114de1ccb17ac9b4a2b8fc0144714d7
-  ORT_VERSION: 1.20.0
+  ORT_VERSION: 1.29.0
 
 jobs:
   build:
@@ -195,6 +195,9 @@ jobs:
 
       - name: Import an MP3 on the emulator
         uses: reactivecircus/android-emulator-runner@v2
+        env:
+          # No NPU on the emulator: API 36 exercises the NPU -> CPU fallback path.
+          ENGINE: ${{ matrix.api-level == 36 && 'NPU' || 'ONNX' }}
         with:
           api-level: ${{ matrix.api-level }}
           arch: x86_64

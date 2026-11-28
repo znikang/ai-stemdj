@@ -1,11 +1,23 @@
 package com.example.stemdj
 
 import android.content.Context
+import android.os.Build
 
 /** Separation engines the user can switch between (same htdemucs model, different runtimes). */
 enum class Engine(val id: Int, val label: String, val modelAsset: String, val dirName: String) {
-    ONNX(1, "ONNX Runtime", "htdemucs.onnx", "onnx"),
-    DEMUCS_CPP(0, "demucs.cpp", "ggml-model-htdemucs-4s-f16.bin", "demucscpp"),
+    NPU(2, "NPU", "htdemucs.onnx", "npu"),
+    ONNX(1, "ONNX (CPU)", "htdemucs.onnx", "onnx"),
+    DEMUCS_CPP(0, "demucs.cpp", "ggml-model-htdemucs-4s-f16.bin", "demucscpp");
+
+    /** NPU needs a Qualcomm Snapdragon (Hexagon) chip and an arm64 build. */
+    val available: Boolean
+        get() = this != NPU || (isSnapdragon() && Build.SUPPORTED_ABIS.firstOrNull() == "arm64-v8a")
+
+    companion object {
+        fun isSnapdragon(): Boolean =
+            (Build.VERSION.SDK_INT >= 31 && Build.SOC_MANUFACTURER.equals("QTI", ignoreCase = true)) ||
+                Build.HARDWARE.startsWith("qcom", ignoreCase = true)
+    }
 }
 
 object Settings {

@@ -1,58 +1,179 @@
 #include "OnnxBackend.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <fstream>
+#include <unordered_map>
 #include <vector>
 
 #include "third_party/demucs_onnx/demucs.hpp"
 
 namespace stemdj {
 
+namespace {
+
+bool readFile(const std::string& path, std::vector<char>& bytes, std::string* error) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) {
+        if (error) *error = "cannot open " + path;
+        return false;
+    }
+    bytes.resize(static_cast<size_t>(f.tellg()));
+    f.seekg(0);
+    f.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    if (!f) {
+        if (error) *error = "cannot read " + path;
+        return false;
+    }
+    return true;
+}
+
+bool fileExists(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    return static_cast<bool>(f);
+}
+
+// Collects ORT log lines that matter for diagnosing NPU use.
+struct LogSink {
+    std::mutex m;
+    std::string text;
+};
+
+void ORT_API_CALL ortLog(void* param, OrtLoggingLevel severity, const char* /*category*/,
+                         const char* /*logid*/, const char* /*codeLocation*/, const char* message) {
+    auto* sink = static_cast<LogSink*>(param);
+    const std::string msg = message ? message : "";
+    const bool relevant = severity >= ORT_LOGGING_LEVEL_WARNING ||
+                          msg.find("QNN") != std::string::npos ||
+                          msg.find("partition") != std::string::npos ||
+                          msg.find("nodes") != std::string::npos;
+    if (!relevant) return;
+    std::lock_guard<std::mutex> g(sink->m);
+    if (sink->text.size() < 6000) sink->text += msg + "\n";
+}
+
+}  // namespace
+
 struct OnnxBackend::Impl {
+    LogSink log;  // declared before model: the Env (inside model) logs into it
     demucsonnx::demucs_model model;
     bool loaded = false;
+    bool npu = false;
+    std::string report;
+
+    void resetModelNames() {
+        model.sess.reset();
+        model.input_names.clear();
+        model.output_names.clear();
+        model.input_names_ptrs.clear();
+        model.output_names_ptrs.clear();
+    }
 };
 
 OnnxBackend::OnnxBackend() : impl_(std::make_unique<Impl>()) {}
 OnnxBackend::~OnnxBackend() = default;
 
 bool OnnxBackend::isLoaded() const { return impl_->loaded; }
+bool OnnxBackend::npuActive() const { return impl_->npu; }
+
+std::string OnnxBackend::diagnostics() const {
+    std::lock_guard<std::mutex> g(impl_->log.m);
+    std::string s = impl_->report;
+    if (!impl_->log.text.empty()) s += "--- onnxruntime ---\n" + impl_->log.text;
+    return s;
+}
 
 bool OnnxBackend::load(const std::string& modelPath, int intraOpThreads, std::string* error,
                        bool lowMemory) {
-    std::vector<char> bytes;
-    {
-        std::ifstream f(modelPath, std::ios::binary | std::ios::ate);
-        if (!f) {
-            if (error) *error = "cannot open " + modelPath;
-            return false;
-        }
-        bytes.resize(static_cast<size_t>(f.tellg()));
-        f.seekg(0);
-        f.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-        if (!f) {
-            if (error) *error = "cannot read " + modelPath;
-            return false;
-        }
-    }
+    OnnxOptions o;
+    o.intraOpThreads = intraOpThreads;
+    o.lowMemory = lowMemory;
+    return load(modelPath, o, error);
+}
+
+bool OnnxBackend::load(const std::string& modelPath, const OnnxOptions& o, std::string* error) {
+    impl_ = std::make_unique<Impl>();
+    Impl& im = *impl_;
     try {
+        im.model.env = Ort::Env(o.useNpu ? ORT_LOGGING_LEVEL_INFO : ORT_LOGGING_LEVEL_WARNING,
+                                "stemdj", ortLog, &im.log);
+    } catch (const std::exception& e) {
+        if (error) *error = std::string("onnxruntime env: ") + e.what();
+        return false;
+    }
+
+    auto baseOptions = [&] {
         Ort::SessionOptions so;
-        so.SetIntraOpNumThreads(std::max(1, intraOpThreads));
+        so.SetIntraOpNumThreads(std::max(1, o.intraOpThreads));
         so.SetInterOpNumThreads(1);
         so.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
-        if (lowMemory) {
+        if (o.lowMemory) {
             so.DisableCpuMemArena();
             so.DisableMemPattern();
             so.AddConfigEntry("session.use_device_allocator_for_initializers", "1");
         }
-        impl_ = std::make_unique<Impl>();  // fresh model/env on reload
-        impl_->loaded = demucsonnx::load_model(bytes, impl_->model, so);
-        if (!impl_->loaded && error) *error = "unexpected model outputs";
-    } catch (const Ort::Exception& e) {
-        if (error) *error = std::string("onnxruntime: ") + e.what();
-        impl_->loaded = false;
+        return so;
+    };
+
+    std::string err;
+    if (o.useNpu) {
+        const std::string ctx = o.cacheDir.empty() ? "" : o.cacheDir + "/htdemucs_qnn_ctx.onnx";
+        for (int attempt = 0; attempt < 2 && !im.loaded; ++attempt) {
+            const bool useCtx = !ctx.empty() && fileExists(ctx);
+            try {
+                Ort::SessionOptions so = baseOptions();
+                std::unordered_map<std::string, std::string> qnn{
+                    {"backend_path", "libQnnHtp.so"},
+                    {"htp_performance_mode", "burst"},
+                    {"enable_htp_fp16_precision", "1"},  // fp32 model, fp16 on the HTP
+                    {"htp_graph_finalization_optimization_mode", "3"},
+                };
+                so.AppendExecutionProvider("QNN", qnn);
+                if (!useCtx && !ctx.empty()) {
+                    // Dump the compiled graph so the next load skips compilation.
+                    so.AddConfigEntry("ep.context_enable", "1");
+                    so.AddConfigEntry("ep.context_file_path", ctx.c_str());
+                }
+                std::vector<char> bytes;
+                if (!readFile(useCtx ? ctx : modelPath, bytes, &err)) throw std::runtime_error(err);
+                im.resetModelNames();
+                im.loaded = demucsonnx::load_model(bytes, im.model, so);
+                im.npu = im.loaded;
+                im.report += useCtx ? "NPU: loaded cached compiled model\n"
+                                    : "NPU: compiled model for this device\n";
+            } catch (const std::exception& e) {
+                im.report += std::string("NPU attempt failed: ") + e.what() + "\n";
+                im.loaded = false;
+                im.npu = false;
+                if (useCtx) {
+                    std::remove(ctx.c_str());  // stale cache (e.g. after an update): recompile
+                } else {
+                    break;
+                }
+            }
+        }
+        if (!im.loaded) im.report += "NPU unavailable -> running on CPU\n";
     }
-    return impl_->loaded;
+
+    if (!im.loaded) {
+        try {
+            std::vector<char> bytes;
+            if (!readFile(modelPath, bytes, &err)) {
+                if (error) *error = err;
+                return false;
+            }
+            Ort::SessionOptions so = baseOptions();
+            im.resetModelNames();
+            im.loaded = demucsonnx::load_model(bytes, im.model, so);
+            if (!im.loaded) err = "unexpected model outputs";
+            im.report += "CPU: " + std::string(im.loaded ? "ok" : "failed") + "\n";
+        } catch (const std::exception& e) {
+            err = std::string("onnxruntime: ") + e.what();
+            im.loaded = false;
+        }
+    }
+    if (!im.loaded && error) *error = err;
+    return im.loaded;
 }
 
 int OnnxBackend::numStems() const { return impl_->loaded ? impl_->model.nb_sources : 4; }

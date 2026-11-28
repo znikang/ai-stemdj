@@ -18,7 +18,8 @@ Android Studio 如果提示升級 AGP / Kotlin / Compose 版本，直接接受�
 
 | 引擎 | 說明 | 模型 |
 |---|---|---|
-| **ONNX Runtime**（預設） | [demucs.onnx](https://github.com/sevagh/demucs.onnx)：STFT 在 C++，神經網路交給 ONNX Runtime（最佳化過的 CPU 核心，之後可接 NPU） | `htdemucs.onnx`（166 MB，CI 從官方 PyTorch 權重轉出，並與 PyTorch 結果比對） |
+| **NPU**（Snapdragon） | 同一個 ONNX 模型，透過 ONNX Runtime 的 QNN 執行模組在 Hexagon NPU 上以 fp16 執行；第一次會編譯並快取，不支援的節點與失敗時自動改用 CPU | 同下 |
+| **ONNX (CPU)** | [demucs.onnx](https://github.com/sevagh/demucs.onnx)：STFT 在 C++，神經網路交給 ONNX Runtime（最佳化過的 CPU 核心，之後可接 NPU） | `htdemucs.onnx`（166 MB，CI 從官方 PyTorch 權重轉出，並與 PyTorch 結果比對） |
 | **demucs.cpp** | 手寫 Eigen 實作，速度較慢 | `ggml-model-htdemucs-4s-f16.bin`（81 MB） |
 
 兩個引擎的分軌結果分開快取（`files/stems/<歌曲>/<引擎>/`），同一首歌可以兩邊都分來比較，deck 上會顯示分軌耗時。
