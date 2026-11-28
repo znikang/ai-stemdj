@@ -153,7 +153,7 @@ fun DjScreen(vm: DjViewModel = viewModel()) {
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            EngineSelector(state.engine, vm::setEngine)
+            EngineSelector(state, vm)
             state.decks.forEachIndexed { i, deck ->
                 DeckCard(i, deck, state.engine, vm, onImport = { pickers[i].launch(arrayOf("audio/*")) })
             }
@@ -173,7 +173,9 @@ fun DjScreen(vm: DjViewModel = viewModel()) {
 }
 
 @Composable
-private fun EngineSelector(current: Engine, onSelect: (Engine) -> Unit) {
+private fun EngineSelector(state: DjUiState, vm: DjViewModel) {
+    val current = state.engine
+    val onSelect: (Engine) -> Unit = vm::setEngine
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(12.dp)) {
             Text("分軌引擎", style = MaterialTheme.typography.titleSmall)
@@ -192,6 +194,13 @@ private fun EngineSelector(current: Engine, onSelect: (Engine) -> Unit) {
                     "NPU 第一次會先編譯模型（可能要幾分鐘），之後就快了；不支援的部分會自動用 CPU 算。",
                     style = MaterialTheme.typography.bodySmall,
                 )
+                val t = state.npuTest
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedButton(onClick = vm::testNpu, enabled = !t.running) { Text("測試 NPU") }
+                    Spacer(Modifier.width(8.dp))
+                    if (t.running) Text("測試中…（第一次要編譯，可能幾分鐘）", style = MaterialTheme.typography.bodySmall)
+                }
+                if (!t.running && t.result != null) NpuInfo(t.result)
             }
             Text(
                 "新匯入的歌會用選取的引擎分軌；兩個引擎的結果分開快取，可以互相比較。",

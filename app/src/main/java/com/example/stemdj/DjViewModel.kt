@@ -35,10 +35,14 @@ data class DeckUi(
     val tempo: Float = 1f,
 )
 
+/** Result of the "測試 NPU" button. */
+data class NpuTest(val running: Boolean = false, val result: String? = null)
+
 data class DjUiState(
     val decks: List<DeckUi> = List(2) { DeckUi() },
     val crossfader: Float = 0.5f,
     val engine: Engine = Engine.ONNX,
+    val npuTest: NpuTest = NpuTest(),
 )
 
 class DjViewModel(app: Application) : AndroidViewModel(app) {
@@ -83,6 +87,26 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
             }
+        }
+    }
+
+    /** Loads the model with the NPU engine (no song needed) and reports whether the NPU is used. */
+    fun testNpu() {
+        if (_state.value.npuTest.running) return
+        _state.update { it.copy(npuTest = NpuTest(running = true)) }
+        viewModelScope.launch(Dispatchers.IO) {
+            val app = getApplication<StemDJApp>()
+            CrashReporter.breadcrumb(app, "測試 NPU")
+            val result = try {
+                val model = repo.ensureModel(Engine.NPU)
+                NativeBridge.loadModel(h, Engine.NPU.id, model.path)?.let { "CPU\n載入失敗：$it" }
+                    ?: NativeBridge.engineInfo(h)
+            } catch (e: Exception) {
+                "CPU\n錯誤：${e.message ?: e.javaClass.simpleName}"
+            } finally {
+                CrashReporter.clearBreadcrumb(app)
+            }
+            _state.update { it.copy(npuTest = NpuTest(running = false, result = result)) }
         }
     }
 

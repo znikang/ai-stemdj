@@ -126,6 +126,12 @@ class SeparationService : Service() {
             val model = repo.ensureModel(job.engine)
             NativeBridge.loadModel(app.native, job.engine.id, model.path)?.let { error(it) }
             val engineInfo = if (job.engine == Engine.DEMUCS_CPP) "" else NativeBridge.engineInfo(app.native)
+            // Say where it actually runs: the NPU engine may have fallen back to the CPU.
+            val separatingLabel = when {
+                job.engine != Engine.NPU -> "分軌中"
+                engineInfo.startsWith("NPU") -> "分軌中 · NPU"
+                else -> "分軌中 · CPU（NPU 無法使用）"
+            }
 
             AudioDecoder.decodeToWav(this, job.uri, inputWav, { cancelRequested.get() }) { p ->
                 report("解碼", 0.05f * p)
@@ -134,7 +140,7 @@ class SeparationService : Service() {
 
             val outDir = repo.stemDir(job.songKey, job.engine).apply { mkdirs() }
             val err = NativeBridge.separate(app.native, job.engine.id, inputWav.path, outDir.path, ProgressListener { p ->
-                report("分軌中", 0.05f + 0.95f * p)
+                report(separatingLabel, 0.05f + 0.95f * p)
             })
             when (err) {
                 null -> SeparationStatus.set(job.key, SepState.Done((SystemClock.elapsedRealtime() - t0) / 1000f, engineInfo))
