@@ -56,6 +56,14 @@ for p in range(n_parts):
                     outs.append(o)
     part_io.append((lo, hi, ins, outs))
 
+# Tensors that don't depend on the audio (Constant/Shape chains): passing them
+# between parts as inputs makes e.g. Reshape targets "unknown" to the NPU, so
+# they are baked into the consuming part as initializers instead.
+dyn = set(graph_inputs)
+for n in nodes:
+    if any(i in dyn for i in n.input if i):
+        dyn.update(n.output)
+
 # Pass 2: concrete shapes of every cut tensor, by running the full model with
 # all of them exposed as outputs. NPUs need static shapes; without them QNN
 # rejects nodes with "Cannot get shape" and ORT can't fuse e.g. Erf -> Gelu.
@@ -80,6 +88,8 @@ names = [o.name for o in probe_sess.get_outputs()]
 vals = dict(zip(names, probe_sess.run(names, feeds)))
 vals.update(feeds)
 shapes = {t: (vals[t].shape, onnx.helper.np_dtype_to_tensor_dtype(vals[t].dtype)) for t in cut}
+const_vals = {t: vals[t] for t in cut if t not in dyn and t not in graph_inputs}
+print(f"{len(cut)} cut tensors, {len(const_vals)} constant (baked in)")
 del probe, probe_sess, vals
 
 def set_static(vi):
@@ -97,14 +107,23 @@ for p, (lo, hi, ins, outs) in enumerate(part_io):
     path = os.path.join(out_dir, name)
     utils.extract_model(src, path, ins, outs, check_model=False)
     m = onnx.load(path)
+    from onnx import numpy_helper
+    for vi in list(m.graph.input):
+        if vi.name in const_vals:
+            m.graph.input.remove(vi)
+            m.graph.initializer.append(numpy_helper.from_array(const_vals[vi.name], vi.name))
+    for vi in list(m.graph.output):
+        if vi.name in const_vals and vi.name not in graph_outputs:
+            m.graph.output.remove(vi)
     for vi in list(m.graph.input) + list(m.graph.output):
         if vi.name in shapes:
             set_static(vi)
     m = onnx.shape_inference.infer_shapes(m)
     onnx.save(m, path)
     size = os.path.getsize(path) / 1e6
-    in_desc = ", ".join(f"{t}{list(shapes[t][0])}" for t in ins[:3])
-    print(f"part {p}: nodes {lo}-{hi}, {len(ins)} inputs, {len(outs)} outputs, {size:.1f} MB; e.g. {in_desc}")
+    dyn_ins = [t for t in ins if t not in const_vals]
+    in_desc = ", ".join(f"{t}{list(shapes[t][0])}" for t in dyn_ins[:3])
+    print(f"part {p}: nodes {lo}-{hi}, {len(dyn_ins)} inputs, {len(outs)} outputs, {size:.1f} MB; e.g. {in_desc}")
     manifest.append("part " + name)
     parts.append(path)
 
