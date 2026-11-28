@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <fstream>
+#include <functional>
 #include <unordered_map>
 #include <vector>
 
@@ -137,17 +138,27 @@ bool OnnxBackend::load(const std::string& modelPath, const OnnxOptions& o, std::
 
     std::string err;
     if (o.useNpu) {
-        const std::string ctx = o.cacheDir.empty() ? "" : o.cacheDir + "/htdemucs_qnn_ctx.onnx";
+        // Cache file name depends on the options: a graph compiled with other
+        // settings must not be reused.
+        std::string optKey;
+        for (const auto& kv : o.qnnOptions) optKey += kv.first + "=" + kv.second + ";";
+        const std::string ctx = (o.cacheDir.empty() || !o.useContextCache)
+                                    ? ""
+                                    : o.cacheDir + "/htdemucs_qnn_ctx_" +
+                                          std::to_string(std::hash<std::string>{}(optKey) % 1000000) + ".onnx";
+        im.log.step("qnn options: " + (optKey.empty() ? std::string("(defaults)") : optKey));
         for (int attempt = 0; attempt < 2 && !im.loaded; ++attempt) {
             const bool useCtx = !ctx.empty() && fileExists(ctx);
             try {
                 Ort::SessionOptions so = baseOptions();
-                std::unordered_map<std::string, std::string> qnn{
-                    {"backend_path", "libQnnHtp.so"},
-                    {"htp_performance_mode", "burst"},
-                    {"enable_htp_fp16_precision", "1"},  // fp32 model, fp16 on the HTP
-                    {"htp_graph_finalization_optimization_mode", "3"},
-                };
+                std::unordered_map<std::string, std::string> qnn;
+                if (o.qnnOptions.empty()) {
+                    qnn = {{"htp_performance_mode", "burst"},
+                           {"enable_htp_fp16_precision", "1"}};  // fp32 model, fp16 on the HTP
+                } else {
+                    for (const auto& kv : o.qnnOptions) qnn[kv.first] = kv.second;
+                }
+                qnn["backend_path"] = "libQnnHtp.so";
                 so.AppendExecutionProvider("QNN", qnn);
                 if (!useCtx && !ctx.empty()) {
                     // Dump the compiled graph so the next load skips compilation.

@@ -6,6 +6,8 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "Separator.h"
 
@@ -21,6 +23,10 @@ struct OnnxOptions {
     bool useNpu = false;
     // Where the compiled NPU graph is cached (first compile can take minutes).
     std::string cacheDir;
+    // QNN provider options (key, value); empty = built-in defaults.
+    std::vector<std::pair<std::string, std::string>> qnnOptions;
+    // Cache the compiled NPU graph in cacheDir (off for probing).
+    bool useContextCache = true;
     // If set, every ORT/QNN log line (INFO+) and each load step is appended and
     // flushed here, so the trail survives a native crash inside QNN.
     std::string logFile;

@@ -11,11 +11,15 @@ class StemDJApp : Application() {
     override fun onCreate() {
         super.onCreate()
         instance = this
-        CrashReporter.install(this)
+        // The NPU probe runs in its own process; only the main process reports crashes.
+        if (isMainProcess()) CrashReporter.install(this)
         repo = StemRepository(this)
         val qnnCache = java.io.File(filesDir, "qnn").apply { mkdirs() }
         NativeBridge.setPaths(native, qnnCache.path, applicationInfo.nativeLibraryDir)
     }
+
+    private fun isMainProcess(): Boolean =
+        android.os.Build.VERSION.SDK_INT < 28 || Application.getProcessName() == packageName
 
     /** e.g. "build 16 (a1b2c3d)" */
     val versionLabel: String by lazy {

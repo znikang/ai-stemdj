@@ -1,0 +1,119 @@
+package com.example.stemdj
+
+import android.app.Service
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.ServiceConnection
+import android.os.Bundle
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.IBinder
+import android.os.Looper
+import android.os.Message
+import android.os.Messenger
+import android.os.Process
+import android.os.RemoteException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+
+/**
+ * QNN provider options tried by "測試 NPU", most conservative first. The
+ * aggressive graph optimisation (mode 3) crashed the DSP on a Galaxy Z Fold 8,
+ * so it is tried last. The first configuration that works is saved.
+ */
+val NPU_CONFIGS = listOf(
+    "htp_performance_mode=burst;enable_htp_fp16_precision=1",
+    "htp_performance_mode=burst;enable_htp_fp16_precision=1;enable_htp_spill_fill_buffer=1",
+    "htp_performance_mode=high_performance;enable_htp_fp16_precision=1;vtcm_mb=8",
+    "htp_performance_mode=burst;enable_htp_fp16_precision=1;htp_graph_finalization_optimization_mode=3",
+)
+
+/**
+ * Runs one NPU probe in the separate ":npuprobe" process (see the manifest).
+ * Qualcomm's FastRPC library aborts the whole process when the DSP side fails,
+ * so isolating it keeps the app alive. The process kills itself after each
+ * probe so every configuration starts from a clean DSP session.
+ */
+class NpuProbeService : Service() {
+    private lateinit var thread: HandlerThread
+    private lateinit var messenger: Messenger
+
+    override fun onCreate() {
+        super.onCreate()
+        thread = HandlerThread("npu-probe").apply { start() }
+        messenger = Messenger(Handler(thread.looper) { msg -> handle(msg); true })
+    }
+
+    private fun handle(msg: Message) {
+        if (msg.what != MSG_PROBE) return
+        val replyTo = msg.replyTo ?: return
+        val config = msg.data.getString(KEY_CONFIG) ?: ""
+        val result = try {
+            val app = application as StemDJApp
+            val model = app.repo.ensureModel(Engine.NPU)
+            NativeBridge.probeNpu(app.native, model.path, config)
+        } catch (e: Exception) {
+            "RESULT error=${e.message ?: e.javaClass.simpleName}"
+        }
+        val reply = Message.obtain(null, MSG_RESULT).apply {
+            data = Bundle().apply { putString(KEY_RESULT, result.take(60_000)) }
+        }
+        runCatching { replyTo.send(reply) }
+        Handler(Looper.getMainLooper()).postDelayed({ Process.killProcess(Process.myPid()) }, 300)
+    }
+
+    override fun onBind(intent: Intent?): IBinder = messenger.binder
+
+    companion object {
+        const val MSG_PROBE = 1
+        const val MSG_RESULT = 2
+        const val KEY_CONFIG = "config"
+        const val KEY_RESULT = "result"
+    }
+}
+
+object NpuProber {
+    /** Returns the probe report; first line starts with "RESULT" ("RESULT crash" if the process died). */
+    suspend fun probe(context: Context, config: String, timeoutMs: Long = 10 * 60_000L): String =
+        withContext(Dispatchers.Main) {
+            val result = CompletableDeferred<String>()
+            val replies = Messenger(Handler(Looper.getMainLooper()) { msg ->
+                if (msg.what == NpuProbeService.MSG_RESULT) {
+                    result.complete(msg.data.getString(NpuProbeService.KEY_RESULT) ?: "RESULT error=empty")
+                }
+                true
+            })
+            var sent = false
+            val conn = object : ServiceConnection {
+                override fun onServiceConnected(name: ComponentName?, binder: IBinder) {
+                    if (sent) return  // auto-reconnect after the process exits: don't probe twice
+                    sent = true
+                    try {
+                        binder.linkToDeath({ result.complete("RESULT crash") }, 0)
+                        Messenger(binder).send(Message.obtain(null, NpuProbeService.MSG_PROBE).apply {
+                            replyTo = replies
+                            data = Bundle().apply { putString(NpuProbeService.KEY_CONFIG, config) }
+                        })
+                    } catch (e: RemoteException) {
+                        result.complete("RESULT crash")
+                    }
+                }
+
+                override fun onServiceDisconnected(name: ComponentName?) {
+                    result.complete("RESULT crash")
+                }
+            }
+            val intent = Intent(context, NpuProbeService::class.java)
+            if (!context.bindService(intent, conn, Context.BIND_AUTO_CREATE)) {
+                return@withContext "RESULT error=bind failed"
+            }
+            try {
+                withTimeoutOrNull(timeoutMs) { result.await() } ?: "RESULT error=timeout"
+            } finally {
+                runCatching { context.unbindService(conn) }
+            }
+        }
+}

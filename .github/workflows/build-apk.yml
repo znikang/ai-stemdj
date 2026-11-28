@@ -198,6 +198,7 @@ jobs:
         env:
           # No NPU on the emulator: API 36 exercises the NPU -> CPU fallback path.
           ENGINE: ${{ matrix.api-level == 36 && 'NPU' || 'ONNX' }}
+          PROBE: ${{ matrix.api-level == 34 && '1' || '0' }}
         with:
           api-level: ${{ matrix.api-level }}
           arch: x86_64

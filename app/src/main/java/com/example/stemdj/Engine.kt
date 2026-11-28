@@ -28,4 +28,9 @@ object Settings {
             .getOrDefault(Engine.ONNX)
 
     fun setEngine(c: Context, e: Engine) = prefs(c).edit().putString("engine", e.name).apply()
+
+    /** QNN options that passed "測試 NPU" on this phone, or null if none yet. */
+    fun npuConfig(c: Context): String? = prefs(c).getString("npuConfig", null)
+
+    fun setNpuConfig(c: Context, cfg: String?) = prefs(c).edit().putString("npuConfig", cfg).apply()
 }

@@ -54,7 +54,7 @@ object CrashReporter {
         if (Build.VERSION.SDK_INT >= 30) {
             val am = ctx.getSystemService(ActivityManager::class.java)
             val info = am.getHistoricalProcessExitReasons(ctx.packageName, 0, 5)
-                .firstOrNull { it.timestamp > seen && it.reason in ABNORMAL }
+                .firstOrNull { it.timestamp > seen && it.reason in ABNORMAL && it.processName == ctx.packageName }
             if (info != null) {
                 seenFile.writeText(info.timestamp.toString())
                 val time = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date(info.timestamp))

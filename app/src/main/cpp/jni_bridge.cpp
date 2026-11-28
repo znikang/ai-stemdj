@@ -11,6 +11,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "AudioPlayer.h"
@@ -34,6 +35,7 @@ struct Native {
     std::unique_ptr<DemucsBackend> demucs;
     std::unique_ptr<OnnxBackend> onnx;
     bool onnxWantsNpu = false;
+    std::string onnxConfig;
     std::string cacheDir;
     std::atomic<bool> cancel{false};
 };
@@ -43,6 +45,21 @@ constexpr int kEngineOnnx = 1;
 constexpr int kEngineNpu = 2;  // ONNX Runtime + QNN (Hexagon NPU), CPU fallback
 
 int workerCores(int cores) { return cores > 3 ? cores - 2 : 1; }
+
+// "k=v;k=v" -> pairs (QNN provider options chosen by the NPU probe).
+std::vector<std::pair<std::string, std::string>> parseOptions(const std::string& s) {
+    std::vector<std::pair<std::string, std::string>> out;
+    size_t pos = 0;
+    while (pos < s.size()) {
+        size_t end = s.find(';', pos);
+        if (end == std::string::npos) end = s.size();
+        const std::string item = s.substr(pos, end - pos);
+        const size_t eq = item.find('=');
+        if (eq != std::string::npos && eq > 0) out.emplace_back(item.substr(0, eq), item.substr(eq + 1));
+        pos = end + 1;
+    }
+    return out;
+}
 
 Native* N(jlong h) { return reinterpret_cast<Native*>(h); }
 
@@ -106,7 +123,7 @@ FN(void, stop)(JNIEnv*, jobject, jlong h) { N(h)->player.stop(); }
 
 // Loads the model for `engine`, freeing the other engine's model.
 // Returns null on success, else an error message.
-FN(jstring, loadModel)(JNIEnv* env, jobject, jlong h, jint engine, jstring path) {
+FN(jstring, loadModel)(JNIEnv* env, jobject, jlong h, jint engine, jstring path, jstring npuConfig) {
     Native* n = N(h);
     std::lock_guard<std::mutex> g(n->sepMutex);
     const std::string p = str(env, path);
@@ -116,12 +133,14 @@ FN(jstring, loadModel)(JNIEnv* env, jobject, jlong h, jint engine, jstring path)
         if (engine == kEngineOnnx || engine == kEngineNpu) {
             const bool npu = engine == kEngineNpu;
             n->demucs.reset();
-            if (n->onnx && n->onnx->isLoaded() && n->onnxWantsNpu == npu) return nullptr;
+            const std::string cfg = npu ? str(env, npuConfig) : std::string();
+            if (n->onnx && n->onnx->isLoaded() && n->onnxWantsNpu == npu && n->onnxConfig == cfg) return nullptr;
             n->onnx.reset();  // free the previous session before building a new one
             LOGI("loadModel[%s]: %s", npu ? "npu" : "onnx", p.c_str());
             OnnxOptions o;
             o.intraOpThreads = workerCores(cores);
             o.useNpu = npu;
+            o.qnnOptions = parseOptions(cfg);
             o.cacheDir = n->cacheDir;
             if (!n->cacheDir.empty()) o.logFile = n->cacheDir + "/ort_log.txt";
             auto b = std::make_unique<OnnxBackend>();
@@ -133,6 +152,7 @@ FN(jstring, loadModel)(JNIEnv* env, jobject, jlong h, jint engine, jstring path)
             }
             n->onnx = std::move(b);
             n->onnxWantsNpu = npu;
+            n->onnxConfig = cfg;
         } else {
             n->onnx.reset();
             if (n->demucs && n->demucs->isLoaded()) return nullptr;
@@ -223,6 +243,54 @@ FN(jstring, engineInfo)(JNIEnv* env, jobject, jlong h) {
     std::string s;
     if (n->onnx) s = (n->onnx->npuActive() ? "NPU 啟用\n" : "CPU\n") + n->onnx->diagnostics();
     return env->NewStringUTF(s.c_str());
+}
+
+// NPU probe (runs in the isolated :npuprobe process, so a crash inside the
+// Qualcomm stack only kills that process). Loads the model with `config`
+// without caching, then separates 10 s of noise and reports timings.
+// First line: "RESULT npu=<0|1> load=<s> infer=<s>" or "RESULT error=...".
+FN(jstring, probeNpu)(JNIEnv* env, jobject, jlong h, jstring modelPath, jstring config) {
+    Native* n = N(h);
+    std::lock_guard<std::mutex> g(n->sepMutex);
+    const int cores = static_cast<int>(std::thread::hardware_concurrency());
+    OnnxOptions o;
+    o.intraOpThreads = workerCores(cores);
+    o.useNpu = true;
+    o.useContextCache = false;
+    o.qnnOptions = parseOptions(str(env, config));
+    o.cacheDir = n->cacheDir;
+    if (!n->cacheDir.empty()) o.logFile = n->cacheDir + "/probe_log.txt";
+    std::string err;
+    std::string out;
+    try {
+        OnnxBackend b;
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool ok = b.load(str(env, modelPath), o, &err);
+        const double loadS = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        if (!ok) {
+            out = "RESULT error=" + err + "\n";
+        } else {
+            const int64_t len = 441000;  // 10 s at 44.1 kHz
+            std::vector<float> L(len), R(len), res(static_cast<size_t>(b.numStems()) * 2 * len);
+            uint32_t x = 12345;
+            for (int64_t i = 0; i < len; ++i) {
+                x = x * 1664525u + 1013904223u;
+                L[i] = R[i] = (static_cast<float>(x >> 8) / 16777216.0f - 0.5f) * 0.2f;
+            }
+            const auto t1 = std::chrono::steady_clock::now();
+            b.process(L.data(), R.data(), len, res.data(), nullptr);
+            const double inferS = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
+            char buf[160];
+            std::snprintf(buf, sizeof buf, "RESULT npu=%d load=%.1f infer=%.2f\n", b.npuActive() ? 1 : 0,
+                          loadS, inferS);
+            out = buf;
+        }
+        out += b.diagnostics();
+    } catch (const std::exception& e) {
+        out = std::string("RESULT error=") + e.what() + "\n";
+    }
+    LOGI("probeNpu: %s", out.substr(0, out.find('\n')).c_str());
+    return env->NewStringUTF(out.c_str());
 }
 
 FN(void, cancelSeparation)(JNIEnv*, jobject, jlong h) { N(h)->cancel = true; }

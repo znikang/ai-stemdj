@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 enum class DeckStatus { Empty, Separating, Loading, Ready, Error }
 
@@ -35,8 +36,14 @@ data class DeckUi(
     val tempo: Float = 1f,
 )
 
-/** Result of the "測試 NPU" button. */
-data class NpuTest(val running: Boolean = false, val result: String? = null)
+/** State of the "測試 NPU" button (runs every config in NPU_CONFIGS in an isolated process). */
+data class NpuTest(
+    val running: Boolean = false,
+    val progress: String = "",
+    val lines: List<String> = emptyList(),  // one summary line per tried config
+    val details: String = "",               // full probe reports, for "複製診斷"
+    val ok: Boolean? = null,                // null = not run yet
+)
 
 data class DjUiState(
     val decks: List<DeckUi> = List(2) { DeckUi() },
@@ -90,23 +97,64 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Loads the model with the NPU engine (no song needed) and reports whether the NPU is used. */
+    /**
+     * Tries each NPU configuration in the isolated :npuprobe process (a crash
+     * there doesn't take the app down) and saves the first one that runs on
+     * the NPU. Stops at the first success.
+     */
     fun testNpu() {
         if (_state.value.npuTest.running) return
-        _state.update { it.copy(npuTest = NpuTest(running = true)) }
-        viewModelScope.launch(Dispatchers.IO) {
+        _state.update { it.copy(npuTest = NpuTest(running = true, progress = "準備模型…")) }
+        viewModelScope.launch {
             val app = getApplication<StemDJApp>()
-            CrashReporter.breadcrumb(app, "測試 NPU")
-            val result = try {
-                val model = repo.ensureModel(Engine.NPU)
-                NativeBridge.loadModel(h, Engine.NPU.id, model.path)?.let { "CPU\n載入失敗：$it" }
-                    ?: NativeBridge.engineInfo(h)
+            val lines = mutableListOf<String>()
+            val details = StringBuilder()
+            var chosen: String? = null
+            try {
+                withContext(Dispatchers.IO) { repo.ensureModel(Engine.NPU) }  // copy once, before probing
+                for ((i, cfg) in NPU_CONFIGS.withIndex()) {
+                    _state.update {
+                        it.copy(npuTest = it.npuTest.copy(
+                            progress = "測試設定 ${i + 1}/${NPU_CONFIGS.size}（編譯模型可能要幾分鐘）",
+                            lines = lines.toList(),
+                        ))
+                    }
+                    val report = NpuProber.probe(app, cfg)
+                    lines += "設定 ${i + 1}：" + summarizeProbe(report)
+                    details.append("=== 設定 ${i + 1}: $cfg\n").append(report).append("\n")
+                    if (report.startsWith("RESULT npu=1")) {
+                        chosen = cfg
+                        break
+                    }
+                }
             } catch (e: Exception) {
-                "CPU\n錯誤：${e.message ?: e.javaClass.simpleName}"
-            } finally {
-                CrashReporter.clearBreadcrumb(app)
+                lines += "錯誤：${e.message ?: e.javaClass.simpleName}"
             }
-            _state.update { it.copy(npuTest = NpuTest(running = false, result = result)) }
+            if (chosen != null) Settings.setNpuConfig(app, chosen)
+            android.util.Log.i("StemDJ", "NPU test done: ok=${chosen != null} | " + lines.joinToString(" | "))
+            _state.update {
+                it.copy(npuTest = NpuTest(
+                    running = false,
+                    progress = if (chosen != null) "✓ 找到可用的 NPU 設定，已儲存" else "✗ 沒有可用的 NPU 設定",
+                    lines = lines.toList(), details = details.toString(), ok = chosen != null,
+                ))
+            }
+        }
+    }
+
+    private fun summarizeProbe(report: String): String {
+        val first = report.lineSequence().firstOrNull().orEmpty()
+        fun num(key: String) = Regex("$key=([0-9.]+)").find(first)?.groupValues?.get(1)?.toFloatOrNull()
+        return when {
+            first.startsWith("RESULT crash") -> "當機（NPU 底層中止）"
+            first.startsWith("RESULT error") -> "失敗：" + first.removePrefix("RESULT error=").take(80)
+            first.startsWith("RESULT npu=0") -> "NPU 沒啟用（改用 CPU）"
+            first.startsWith("RESULT npu=1") -> {
+                val infer = num("infer")
+                val speed = infer?.let { if (it > 0f) " ≈ %.1f 倍即時".format(10f / it) else "" } ?: ""
+                "✓ NPU 可用：編譯 ${num("load")} 秒，10 秒音訊花 $infer 秒$speed"
+            }
+            else -> first.take(80)
         }
     }
 
@@ -118,6 +166,12 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Imports [uri] into [deck], separating with [engine] (default: the selected one). */
     fun importTrack(deck: Int, uri: Uri, engine: Engine = _state.value.engine) {
+        if (engine == Engine.NPU && Settings.npuConfig(getApplication()) == null) {
+            updateDeck(deck) {
+                DeckUi(status = DeckStatus.Error, error = "請先在上方按「測試 NPU」，找到可用的設定後再用 NPU 分軌")
+            }
+            return
+        }
         NativeBridge.setPlaying(h, deck, false)
         updateDeck(deck) { DeckUi(status = DeckStatus.Loading, stage = "讀取檔案", uri = uri, engine = engine) }
         viewModelScope.launch(Dispatchers.IO) {

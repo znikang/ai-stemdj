@@ -44,6 +44,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
@@ -90,11 +91,17 @@ class MainActivity : ComponentActivity() {
      * imports files/song.mp3 into Deck A. Used by the automated emulator test.
      */
     private fun handleDebugImport(intent: Intent?) {
-        val name = intent?.getStringExtra("debug_import") ?: return
         if (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE == 0) return
+        if (intent?.getBooleanExtra("debug_npu_test", false) == true) {
+            vm.testNpu()  // --ez debug_npu_test true
+            return
+        }
+        val name = intent?.getStringExtra("debug_import") ?: return
         // optional: --es debug_engine ONNX|DEMUCS_CPP
         val engine = intent?.getStringExtra("debug_engine")
             ?.let { runCatching { Engine.valueOf(it) }.getOrNull() } ?: vm.state.value.engine
+        // CI: exercise the in-process NPU -> CPU fallback without running the probe first.
+        if (engine == Engine.NPU && Settings.npuConfig(this) == null) Settings.setNpuConfig(this, NPU_CONFIGS[0])
         vm.importTrack(0, Uri.fromFile(File(filesDir, name)), engine)
     }
 
@@ -201,12 +208,28 @@ private fun EngineSelector(state: DjUiState, vm: DjViewModel) {
                     style = MaterialTheme.typography.bodySmall,
                 )
                 val t = state.npuTest
+                val saved = Settings.npuConfig(LocalContext.current)
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    OutlinedButton(onClick = vm::testNpu, enabled = !t.running) { Text("測試 NPU") }
+                    OutlinedButton(onClick = vm::testNpu, enabled = !t.running) {
+                        Text(if (saved == null) "測試 NPU" else "重新測試 NPU")
+                    }
                     Spacer(Modifier.width(8.dp))
-                    if (t.running) Text("測試中…（第一次要編譯，可能幾分鐘）", style = MaterialTheme.typography.bodySmall)
+                    if (t.running) LinearProgressIndicator(Modifier.weight(1f))
                 }
-                if (!t.running && t.result != null) NpuInfo(t.result)
+                if (t.progress.isNotEmpty()) Text(t.progress, style = MaterialTheme.typography.bodySmall)
+                for (line in t.lines) Text(line, style = MaterialTheme.typography.bodySmall)
+                if (!t.running && t.details.isNotEmpty()) {
+                    val clipboard = LocalClipboardManager.current
+                    TextButton(onClick = {
+                        val dev = "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}, Android ${android.os.Build.VERSION.RELEASE}"
+                        clipboard.setText(AnnotatedString(
+                            "版本：${StemDJApp.instance.versionLabel}\n裝置：$dev\n" + t.lines.joinToString("\n") + "\n\n" + t.details
+                        ))
+                    }) { Text("複製診斷") }
+                }
+                if (t.ok == null && saved != null) {
+                    Text("已儲存可用的 NPU 設定。", style = MaterialTheme.typography.bodySmall)
+                }
             }
             Text(
                 "新匯入的歌會用選取的引擎分軌；兩個引擎的結果分開快取，可以互相比較。",

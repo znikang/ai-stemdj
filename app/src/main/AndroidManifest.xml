@@ -27,6 +27,13 @@
             </intent-filter>
         </activity>
 
+        <!-- NPU probe in its own process: Qualcomm's FastRPC aborts the whole
+             process when the DSP fails, so keep that away from the app. -->
+        <service
+            android:name=".NpuProbeService"
+            android:exported="false"
+            android:process=":npuprobe" />
+
         <service
             android:name=".SeparationService"
             android:exported="false"

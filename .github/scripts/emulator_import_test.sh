@@ -34,6 +34,21 @@ done
 sleep 3
 
 echo "RESULT: $result"
+
+# Isolated-process NPU probe plumbing (no NPU on the emulator: expect every
+# config to report "NPU 沒啟用" and the app to stay alive).
+if [ "$result" = OK ] && [ "${PROBE:-0}" = 1 ]; then
+  adb shell am start -n $PKG/.MainActivity --ez debug_npu_test true
+  probe=TIMEOUT
+  for i in $(seq 1 90); do
+    sleep 10
+    if adb logcat -d -s StemDJ | grep -q "NPU test done"; then probe=DONE; break; fi
+    adb shell pidof $PKG >/dev/null || { probe=APP_DIED; break; }
+  done
+  adb logcat -d -s StemDJ | grep -E "probeNpu|NPU test done"
+  echo "PROBE: $probe"
+  [ "$probe" = DONE ] || result=PROBE_$probe
+fi
 adb logcat -d > "$OUT/logcat.txt"
 adb logcat -d -s StemDJ AndroidRuntime DEBUG libc > "$OUT/logcat-app.txt"
 adb shell run-as $PKG ls -laR files > "$OUT/files.txt" 2>&1

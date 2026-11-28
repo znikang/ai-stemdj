@@ -124,7 +124,8 @@ class SeparationService : Service() {
         try {
             report(if (job.engine == Engine.NPU) "NPU 準備模型（第一次要編譯，可能需要幾分鐘）" else "載入模型", 0f)
             val model = repo.ensureModel(job.engine)
-            NativeBridge.loadModel(app.native, job.engine.id, model.path)?.let { error(it) }
+            val npuConfig = if (job.engine == Engine.NPU) Settings.npuConfig(this) ?: "" else ""
+            NativeBridge.loadModel(app.native, job.engine.id, model.path, npuConfig)?.let { error(it) }
             val engineInfo = if (job.engine == Engine.DEMUCS_CPP) "" else NativeBridge.engineInfo(app.native)
             // Say where it actually runs: the NPU engine may have fallen back to the CPU.
             val separatingLabel = when {
