@@ -3,19 +3,35 @@ package com.example.stemdj
 import android.content.Context
 import android.os.Build
 
-/** Separation engines the user can switch between (same htdemucs model, different runtimes). */
-enum class Engine(val id: Int, val label: String, val modelAsset: String, val dirName: String) {
-    // Split into 8 parts (htdemucs_parts.txt lists them): the NPU compiles each
-    // part separately; the whole graph ran out of memory during NPU compilation.
+/**
+ * Separation engine = model (htdemucs 4 stems / htdemucs_6s 6 stems) x runtime.
+ * [id] is the native runtime (0 demucs.cpp, 1 ONNX CPU, 2 ONNX + NPU).
+ * Split models (*_parts.txt): the NPU compiles each part separately; whole
+ * graphs ran out of memory during NPU compilation.
+ */
+enum class Engine(val id: Int, val label: String, val modelAsset: String, val dirName: String, val stems: Int = 4) {
     NPU(2, "NPU", "htdemucs_parts.txt", "npu"),
     ONNX(1, "ONNX (CPU)", "htdemucs_parts.txt", "onnx"),
-    DEMUCS_CPP(0, "demucs.cpp", "ggml-model-htdemucs-4s-f16.bin", "demucscpp");
+    DEMUCS_CPP(0, "demucs.cpp", "ggml-model-htdemucs-4s-f16.bin", "demucscpp"),
+    NPU6(2, "NPU · 6 軌", "htdemucs_6s_parts.txt", "npu6", 6),
+    ONNX6(1, "ONNX (CPU) · 6 軌", "htdemucs_6s_parts.txt", "onnx6", 6);
+
+    val isNpu: Boolean get() = id == 2
+
+    /** Short runtime name for the selector. */
+    val runtimeLabel: String get() = when (id) { 2 -> "NPU"; 1 -> "ONNX (CPU)"; else -> "demucs.cpp" }
 
     /** NPU needs a Qualcomm Snapdragon (Hexagon) chip and an arm64 build. */
     val available: Boolean
-        get() = this != NPU || (isSnapdragon() && Build.SUPPORTED_ABIS.firstOrNull() == "arm64-v8a")
+        get() = !isNpu || (isSnapdragon() && Build.SUPPORTED_ABIS.firstOrNull() == "arm64-v8a")
+
+    /** Same model, other runtime / same runtime, other model (null if that combination doesn't exist). */
+    fun withRuntime(runtime: Int): Engine? = of(runtime, stems)
+    fun withStems(n: Int): Engine? = of(id, n)
 
     companion object {
+        fun of(runtime: Int, stems: Int): Engine? = entries.firstOrNull { it.id == runtime && it.stems == stems }
+
         fun isSnapdragon(): Boolean =
             (Build.VERSION.SDK_INT >= 31 && Build.SOC_MANUFACTURER.equals("QTI", ignoreCase = true)) ||
                 Build.HARDWARE.startsWith("qcom", ignoreCase = true)
@@ -31,15 +47,21 @@ object Settings {
 
     fun setEngine(c: Context, e: Engine) = prefs(c).edit().putString("engine", e.name).apply()
 
-    /** QNN options that passed "測試 NPU" on this phone, or null if none yet. */
-    fun npuConfig(c: Context): String? = prefs(c).getString("npuConfig", null)
+    // NPU results are per model (4-stem keys kept from older builds).
+    private fun npuKey(base: String, e: Engine) = if (e.stems == 6) "${base}6" else base
 
-    fun setNpuConfig(c: Context, cfg: String?) = prefs(c).edit().putString("npuConfig", cfg).apply()
+    /** QNN options that passed "測試 NPU" on this phone for [e]'s model, or null if none yet. */
+    fun npuConfig(c: Context, e: Engine = Engine.NPU): String? = prefs(c).getString(npuKey("npuConfig", e), null)
+
+    fun setNpuConfig(c: Context, cfg: String?, e: Engine = Engine.NPU) =
+        prefs(c).edit().putString(npuKey("npuConfig", e), cfg).apply()
 
     /** Per-part probe results "<nParts>:<ok parts>", reused by the quick NPU test. */
-    fun npuPartResults(c: Context): String? = prefs(c).getString("npuPartResults", null)
+    fun npuPartResults(c: Context, e: Engine = Engine.NPU): String? =
+        prefs(c).getString(npuKey("npuPartResults", e), null)
 
-    fun setNpuPartResults(c: Context, v: String?) = prefs(c).edit().putString("npuPartResults", v).apply()
+    fun setNpuPartResults(c: Context, v: String?, e: Engine = Engine.NPU) =
+        prefs(c).edit().putString(npuKey("npuPartResults", e), v).apply()
 
     /** Export format: true = MP3 320 kbps, false = WAV. */
     fun exportMp3(c: Context): Boolean = prefs(c).getBoolean("exportMp3", true)

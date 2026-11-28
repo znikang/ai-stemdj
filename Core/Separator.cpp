@@ -14,7 +14,7 @@
 
 namespace stemdj {
 
-const char* const kStemNames[kMaxStems] = {"drums", "bass", "other", "vocals"};
+const char* const kStemNames[kMaxStems] = {"drums", "bass", "other", "vocals", "guitar", "piano"};
 
 namespace {
 inline int16_t toInt16(float v) {

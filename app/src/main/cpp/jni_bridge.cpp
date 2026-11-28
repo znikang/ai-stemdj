@@ -36,6 +36,7 @@ struct Native {
     std::unique_ptr<OnnxBackend> onnx;
     bool onnxWantsNpu = false;
     std::string onnxConfig;
+    std::string onnxPath;
     std::string cacheDir;
     std::string qnnPluginPath;  // libonnxruntime_providers_qnn.so in the app's lib dir
     std::atomic<bool> cancel{false};
@@ -166,7 +167,8 @@ FN(jstring, loadModel)(JNIEnv* env, jobject, jlong h, jint engine, jstring path,
             const bool npu = engine == kEngineNpu;
             n->demucs.reset();
             const std::string cfg = npu ? str(env, npuConfig) : std::string();
-            if (n->onnx && n->onnx->isLoaded() && n->onnxWantsNpu == npu && n->onnxConfig == cfg) return nullptr;
+            if (n->onnx && n->onnx->isLoaded() && n->onnxWantsNpu == npu && n->onnxConfig == cfg &&
+                n->onnxPath == p) return nullptr;
             n->onnx.reset();  // free the previous session before building a new one
             LOGI("loadModel[%s]: %s", npu ? "npu" : "onnx", p.c_str());
             OnnxOptions o;
@@ -187,6 +189,7 @@ FN(jstring, loadModel)(JNIEnv* env, jobject, jlong h, jint engine, jstring path,
             n->onnx = std::move(b);
             n->onnxWantsNpu = npu;
             n->onnxConfig = cfg;
+            n->onnxPath = p;
         } else {
             n->onnx.reset();
             if (n->demucs && n->demucs->isLoaded()) return nullptr;

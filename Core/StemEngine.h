@@ -1,4 +1,4 @@
-// StemEngine — real-time 2-deck x 4-stem mixer.
+// StemEngine — real-time 2-deck x up-to-6-stem mixer.
 //
 // Threading model
 //   * Control thread (UI / JNI): load tracks, set parameters, read state.
@@ -19,7 +19,7 @@
 
 namespace stemdj {
 
-constexpr int kMaxStems = 4;
+constexpr int kMaxStems = 6;  // htdemucs: 4, htdemucs_6s: 6 (+ guitar, piano)
 constexpr int kNumDecks = 2;
 
 // Stem order follows Demucs: drums, bass, other, vocals.

@@ -64,6 +64,6 @@ std::string separateWavFile(SeparatorBackend& backend, const std::string& inWav,
 // Loads stem WAVs (same length, any rate) into a TrackData for Deck::loadTrack.
 std::unique_ptr<TrackData> loadStemFiles(const std::string* paths, int count, std::string* error);
 
-extern const char* const kStemNames[kMaxStems];  // "drums","bass","other","vocals"
+extern const char* const kStemNames[kMaxStems];  // "drums","bass","other","vocals","guitar","piano"
 
 }  // namespace stemdj

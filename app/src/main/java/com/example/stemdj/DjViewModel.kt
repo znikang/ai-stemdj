@@ -17,6 +17,9 @@ import kotlinx.coroutines.withContext
 
 enum class DeckStatus { Empty, Separating, Loading, Ready, Error }
 
+/** Number of stems of the loaded track (4 for htdemucs, 6 for htdemucs_6s). */
+val DeckUi.stems: Int get() = engine?.stems ?: 4
+
 data class DeckUi(
     val title: String = "",
     val key: String? = null,          // song key (cache)
@@ -32,8 +35,8 @@ data class DeckUi(
     val duration: Float = 0f,
     val playing: Boolean = false,
     val peak: Float = 0f,
-    val muted: List<Boolean> = List(4) { false },
-    val solo: List<Boolean> = List(4) { false },
+    val muted: List<Boolean> = List(6) { false },
+    val solo: List<Boolean> = List(6) { false },
     val volume: Float = 1f,
     val tempo: Float = 1f,
 )
@@ -110,6 +113,8 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun testNpu(full: Boolean = false) {
         if (_state.value.npuTest.running) return
+        // Test the model of the selected NPU engine (4 or 6 stems).
+        val eng = _state.value.engine.let { if (it.isNpu) it else Engine.NPU }
         _state.update { it.copy(npuTest = NpuTest(running = true, progress = "準備模型…")) }
         viewModelScope.launch {
             val app = getApplication<StemDJApp>()
@@ -129,21 +134,21 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 val manifest = withContext(Dispatchers.IO) {
                     repo.ensureAsset(NPU_TINY_ASSET)
-                    repo.ensureModel(Engine.NPU)
+                    repo.ensureModel(eng)
                 }
                 val nParts = withContext(Dispatchers.IO) { manifest.readLines().count { it.startsWith("part ") } }
 
                 val tiny = step("檢查 NPU 能不能用（迷你模型）", "迷你模型", NPU_TINY, 3 * 60_000L)
                 if (tiny.startsWith("RESULT npu=1")) {
-                    val base = NPU_CONFIGS[0]
+                    val base = NPU_CONFIGS[0] + if (eng.stems == 6) ";stemdj_model=6s" else ""
                     // Per-part results are slow to get (minutes per part) and only
                     // depend on the model + QNN, so reuse them unless asked not to.
                     // Galaxy Z Fold 8 per-part results from build 32 (15 parts, QNN 2.52), so
                     // the first quick test on that phone skips the 20-minute part scan.
-                    if (Settings.npuPartResults(app) == null && android.os.Build.MODEL == "SM-F9710" && nParts == 15) {
-                        Settings.setNpuPartResults(app, "15:4,5,6,7,8,9,10")
+                    if (eng == Engine.NPU && Settings.npuPartResults(app, eng) == null && android.os.Build.MODEL == "SM-F9710" && nParts == 15) {
+                        Settings.setNpuPartResults(app, "15:4,5,6,7,8,9,10", eng)
                     }
-                    val saved = Settings.npuPartResults(app)?.split(":")
+                    val saved = Settings.npuPartResults(app, eng)?.split(":")
                     val okParts = mutableListOf<Int>()
                     if (!full && saved != null && saved.size == 2 && saved[0].toIntOrNull() == nParts) {
                         val known = saved[1].split(",").mapNotNull { it.toIntOrNull() }
@@ -163,7 +168,7 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
                                 "$base;stemdj_only_part=$i", 10 * 60_000L)
                             if (r.startsWith("RESULT npu=1")) okParts += i
                         }
-                        Settings.setNpuPartResults(app, "$nParts:${okParts.joinToString(",")}")
+                        Settings.setNpuPartResults(app, "$nParts:${okParts.joinToString(",")}", eng)
                     }
                     if (okParts.isNotEmpty()) {
                         val plan = "$base;stemdj_npu_parts=${okParts.joinToString(",")}"
@@ -183,7 +188,7 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
             } catch (e: Exception) {
                 lines += "錯誤：${e.message ?: e.javaClass.simpleName}"
             }
-            if (chosen != null) Settings.setNpuConfig(app, chosen)
+            if (chosen != null) Settings.setNpuConfig(app, chosen, eng)
             android.util.Log.i("StemDJ", "NPU test done: ok=${chosen != null} | " + lines.joinToString(" | "))
             _state.update {
                 it.copy(npuTest = NpuTest(
@@ -351,7 +356,7 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Imports [uri] into [deck], separating with [engine] (default: the selected one). */
     fun importTrack(deck: Int, uri: Uri, engine: Engine = _state.value.engine) {
-        if (engine == Engine.NPU && Settings.npuConfig(getApplication()) == null) {
+        if (engine.isNpu && Settings.npuConfig(getApplication(), engine) == null) {
             updateDeck(deck) {
                 DeckUi(status = DeckStatus.Error, error = "請先在上方按「測試 NPU」，找到可用的設定後再用 NPU 分軌")
             }
@@ -392,13 +397,13 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
             val now = _state.value.decks[deck]
             if (now.key != key || now.engine != engine) return@launch // user picked another song meanwhile
             if (err == null) {
-                for (s in 0..3) {
+                for (s in 0 until 6) {
                     NativeBridge.setStemMute(h, deck, s, false)
                     NativeBridge.setStemSolo(h, deck, s, false)
                 }
                 NativeBridge.setRate(h, deck, 1f)
                 updateDeck(deck) {
-                    it.copy(status = DeckStatus.Ready, muted = List(4) { false }, solo = List(4) { false }, tempo = 1f)
+                    it.copy(status = DeckStatus.Ready, muted = List(6) { false }, solo = List(6) { false }, tempo = 1f)
                 }
             } else {
                 updateDeck(deck) { it.copy(status = DeckStatus.Error, error = err) }

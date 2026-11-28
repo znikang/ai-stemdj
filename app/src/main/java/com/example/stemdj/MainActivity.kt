@@ -67,8 +67,9 @@ class MainActivity : ComponentActivity() {
         }
         val crashReport = CrashReporter.pendingReport(this)?.let { report ->
             // Don't keep crashing: if the NPU was in use, fall back to the CPU engine.
-            if (report.contains("NPU") && Settings.engine(this) == Engine.NPU) {
-                Settings.setEngine(this, Engine.ONNX)
+            val e = Settings.engine(this)
+            if (report.contains("NPU") && e.isNpu) {
+                Settings.setEngine(this, e.withRuntime(1) ?: Engine.ONNX)
                 report + "\n（上次當機時正在用 NPU，已自動切回 ONNX (CPU)）"
             } else report
         }
@@ -102,7 +103,7 @@ class MainActivity : ComponentActivity() {
         val engine = intent?.getStringExtra("debug_engine")
             ?.let { runCatching { Engine.valueOf(it) }.getOrNull() } ?: vm.state.value.engine
         // CI: exercise the in-process NPU -> CPU fallback without running the probe first.
-        if (engine == Engine.NPU && Settings.npuConfig(this) == null) Settings.setNpuConfig(this, NPU_CONFIGS[0])
+        if (engine.isNpu && Settings.npuConfig(this, engine) == null) Settings.setNpuConfig(this, NPU_CONFIGS[0], engine)
         vm.importTrack(0, Uri.fromFile(File(filesDir, name)), engine)
     }
 
@@ -119,8 +120,13 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private val STEM_LABELS = listOf("鼓", "貝斯", "其他", "人聲")
-private val STEM_COLORS = listOf(Color(0xFFE5484D), Color(0xFF3E63DD), Color(0xFF30A46C), Color(0xFFF5A524))
+private val STEM_LABELS = listOf("鼓", "貝斯", "其他", "人聲", "吉他", "鋼琴")
+private val STEM_COLORS = listOf(
+    Color(0xFFE5484D), Color(0xFF3E63DD), Color(0xFF30A46C), Color(0xFFF5A524), Color(0xFF8E4EC6), Color(0xFF12A594),
+)
+
+/** Pads per row: 4 stems in one row, 6 stems in two rows of 3. */
+private fun padRows(n: Int) = (0 until n).chunked(if (n > 4) 3 else 4)
 
 @Composable
 private fun CrashDialog(text: String, onDismiss: () -> Unit) {
@@ -197,30 +203,49 @@ private fun EngineSelector(state: DjUiState, vm: DjViewModel) {
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(12.dp)) {
             Text("分軌引擎", style = MaterialTheme.typography.titleSmall)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                for (e in Engine.entries) {
+            // Model (4 / 6 stems) x runtime (NPU / ONNX CPU / demucs.cpp).
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("模型", style = MaterialTheme.typography.labelMedium)
+                for (n in listOf(4, 6)) {
+                    val target = current.withStems(n) ?: Engine.of(1, n)
                     FilterChip(
-                        selected = e == current, onClick = { onSelect(e) }, enabled = e.available,
-                        label = { Text(e.label) },
+                        selected = current.stems == n, onClick = { target?.let(onSelect) },
+                        enabled = target?.available == true,
+                        label = { Text(if (n == 4) "4 軌" else "6 軌（+吉他、鋼琴）") },
                     )
                 }
             }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("執行", style = MaterialTheme.typography.labelMedium)
+                for (rt in listOf(2, 1, 0)) {
+                    val e = current.withRuntime(rt)
+                    FilterChip(
+                        selected = e == current, onClick = { e?.let(onSelect) },
+                        enabled = e?.available == true,
+                        label = { Text(Engine.of(rt, 4)?.runtimeLabel ?: "") },
+                    )
+                }
+            }
+            if (current.stems == 6) {
+                Text("6 軌模型（htdemucs_6s）：吉他還不錯，鋼琴會有不少串音；demucs.cpp 只支援 4 軌。",
+                    style = MaterialTheme.typography.bodySmall)
+            }
             if (!Engine.NPU.available) {
                 Text("這支手機不是 Snapdragon，無法使用 NPU。", style = MaterialTheme.typography.bodySmall)
-            } else if (current == Engine.NPU) {
+            } else if (current.isNpu) {
                 Text(
                     "NPU 第一次會先編譯模型（可能要幾分鐘），之後就快了；不支援的部分會自動用 CPU 算。",
                     style = MaterialTheme.typography.bodySmall,
                 )
                 val t = state.npuTest
-                val saved = Settings.npuConfig(LocalContext.current)
+                val saved = Settings.npuConfig(LocalContext.current, current)
                 // Keep the screen on during the (long) test so the phone doesn't sleep.
                 val view = androidx.compose.ui.platform.LocalView.current
                 androidx.compose.runtime.DisposableEffect(t.running) {
                     view.keepScreenOn = t.running
                     onDispose { view.keepScreenOn = false }
                 }
-                val hasPartResults = Settings.npuPartResults(LocalContext.current) != null
+                val hasPartResults = Settings.npuPartResults(LocalContext.current, current) != null
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     OutlinedButton(onClick = { vm.testNpu(full = false) }, enabled = !t.running) {
                         Text(if (hasPartResults) "測試 NPU（快速）" else "測試 NPU")
@@ -306,7 +331,7 @@ private fun DeckCard(index: Int, d: DeckUi, current: Engine, vm: DjViewModel, on
                             }
                         }
                     }
-                    if (d.engine == Engine.NPU && d.engineInfo.isNotEmpty()) NpuInfo(d.engineInfo)
+                    if (d.engine?.isNpu == true && d.engineInfo.isNotEmpty()) NpuInfo(d.engineInfo)
                     DeckControls(index, d, vm)
                 }
             }
@@ -338,10 +363,10 @@ private fun NpuInfo(info: String) {
 private fun ExportDialog(index: Int, d: DeckUi, vm: DjViewModel, onDismiss: () -> Unit) {
     val busy by vm.exporting.collectAsStateWithLifecycle()
     val anySolo = d.solo.any { it }
-    val audible = (0..3).filter { if (anySolo) d.solo[it] else !d.muted[it] }
+    val audible = (0 until d.stems).filter { if (anySolo) d.solo[it] else !d.muted[it] }
     val mixLabel = when {
         audible.isEmpty() -> "目前混音（全部靜音中）"
-        audible.size == 4 -> "目前混音（4 軌全開）"
+        audible.size == d.stems -> "目前混音（${d.stems} 軌全開）"
         else -> "目前混音：" + audible.joinToString("+") { STEM_LABELS[it] }
     }
     AlertDialog(
@@ -359,8 +384,8 @@ private fun ExportDialog(index: Int, d: DeckUi, vm: DjViewModel, onDismiss: () -
                         label = { Text("WAV 無損") })
                 }
                 Text("存到「音樂/StemDJ」資料夾，點一軌就存一軌", style = MaterialTheme.typography.bodySmall)
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    for (s in 0..3) {
+                for (row in padRows(d.stems)) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    for (s in row) {
                         Button(
                             onClick = { vm.export(index, listOf(s)) }, enabled = !busy,
                             modifier = Modifier.weight(1f).height(52.dp),
@@ -368,8 +393,8 @@ private fun ExportDialog(index: Int, d: DeckUi, vm: DjViewModel, onDismiss: () -
                         ) { Text(STEM_LABELS[s], maxLines = 1) }
                     }
                 }
-                OutlinedButton(onClick = { vm.export(index, (0..3).toList()) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
-                    Text("全部 4 軌")
+                OutlinedButton(onClick = { vm.export(index, (0 until d.stems).toList()) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
+                    Text("全部 ${d.stems} 軌")
                 }
                 OutlinedButton(
                     onClick = { vm.export(index, emptyList(), mix = true) },
@@ -396,27 +421,29 @@ private fun DeckControls(i: Int, d: DeckUi, vm: DjViewModel) {
         onValueChange = { vm.seek(i, it) },
     )
 
-    // Stem pads: tap to mute/unmute. Lit = audible.
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        for (s in 0..3) {
-            val on = !d.muted[s]
-            val mod = Modifier.weight(1f).height(56.dp)
-            if (on) {
-                Button(
-                    onClick = { vm.toggleMute(i, s) }, modifier = mod,
-                    colors = ButtonDefaults.buttonColors(containerColor = STEM_COLORS[s]),
-                ) { Text(STEM_LABELS[s]) }
-            } else {
-                OutlinedButton(onClick = { vm.toggleMute(i, s) }, modifier = mod) { Text(STEM_LABELS[s]) }
+    // Stem pads: tap to mute/unmute. Lit = audible. 6 stems: two rows of 3.
+    for (row in padRows(d.stems)) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            for (s in row) {
+                val on = !d.muted[s]
+                val mod = Modifier.weight(1f).height(56.dp)
+                if (on) {
+                    Button(
+                        onClick = { vm.toggleMute(i, s) }, modifier = mod,
+                        colors = ButtonDefaults.buttonColors(containerColor = STEM_COLORS[s]),
+                    ) { Text(STEM_LABELS[s], maxLines = 1) }
+                } else {
+                    OutlinedButton(onClick = { vm.toggleMute(i, s) }, modifier = mod) { Text(STEM_LABELS[s], maxLines = 1) }
+                }
             }
         }
-    }
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        for (s in 0..3) {
-            FilterChip(
-                selected = d.solo[s], onClick = { vm.toggleSolo(i, s) },
-                label = { Text("Solo") }, modifier = Modifier.weight(1f),
-            )
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            for (s in row) {
+                FilterChip(
+                    selected = d.solo[s], onClick = { vm.toggleSolo(i, s) },
+                    label = { Text("Solo") }, modifier = Modifier.weight(1f),
+                )
+            }
         }
     }
 

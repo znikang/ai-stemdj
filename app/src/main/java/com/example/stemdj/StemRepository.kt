@@ -49,7 +49,7 @@ class StemRepository(private val context: Context) {
     fun stemDir(key: String, engine: Engine) = File(File(stemsRoot, key), engine.dirName)
 
     fun stemFiles(key: String, engine: Engine): List<File> =
-        STEM_NAMES.map { File(stemDir(key, engine), "$it.wav") }
+        STEM_NAMES.take(engine.stems).map { File(stemDir(key, engine), "$it.wav") }
 
     fun isSeparated(key: String, engine: Engine) =
         stemFiles(key, engine).all { it.isFile && it.length() > 44 }
@@ -96,7 +96,7 @@ class StemRepository(private val context: Context) {
     companion object {
         fun statusKey(key: String, engine: Engine) = "$key/${engine.dirName}"
 
-        val STEM_NAMES = listOf("drums", "bass", "other", "vocals")
+        val STEM_NAMES = listOf("drums", "bass", "other", "vocals", "guitar", "piano")
         private const val HASH_PREFIX_BYTES = 256L * 1024
     }
 }

@@ -23,7 +23,7 @@ import java.nio.ByteOrder
  */
 object StemExporter {
 
-    private val LABELS = listOf("鼓", "貝斯", "其他", "人聲")
+    private val LABELS = listOf("鼓", "貝斯", "其他", "人聲", "吉他", "鋼琴")
     private const val MP3_KBPS = 320
 
     /** Saves each chosen stem (indices into drums/bass/other/vocals) as its own file. Returns the folder shown to the user. */
@@ -49,12 +49,13 @@ object StemExporter {
     fun exportMix(context: Context, stems: List<File>, title: String, muted: List<Boolean>, solo: List<Boolean>, mp3: Boolean): String {
         val anySolo = solo.any { it }
         val audible = stems.indices.filter { if (anySolo) solo[it] else !muted[it] }
+        val allButVocals = stems.indices.filter { it != 3 }
         if (audible.isEmpty()) throw IllegalStateException("全部靜音了，沒有東西可以匯出")
         val song = safeName(title)
         val ext = if (mp3) "mp3" else "wav"
         val name = when {
-            audible.size == 4 -> "$song - 混音.$ext"
-            audible == listOf(0, 1, 2) -> "$song - 伴奏.$ext"
+            audible.size == stems.size -> "$song - 混音.$ext"
+            audible == allButVocals -> "$song - 伴奏.$ext"
             else -> "$song - " + audible.joinToString("+") { LABELS[it] } + ".$ext"
         }
         encodeMix(context, song, name, audible.map { stems[it] }, mp3)
