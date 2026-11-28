@@ -18,6 +18,7 @@ import onnxruntime as ort
 from onnx import utils
 
 src, out_dir, n_parts = sys.argv[1], sys.argv[2], int(sys.argv[3])
+base = os.path.basename(src)[:-len(".onnx")]  # htdemucs / htdemucs_6s
 os.makedirs(out_dir, exist_ok=True)
 
 model = onnx.load(src)
@@ -106,7 +107,7 @@ def set_static(vi):
 
 parts = []
 for p, (lo, hi, ins, outs) in enumerate(part_io):
-    name = f"htdemucs.part{len(parts)}.onnx"  # consecutive names, skipped parts leave no gap
+    name = f"{base}.part{len(parts)}.onnx"  # consecutive names, skipped parts leave no gap
     path = os.path.join(out_dir, name)
     utils.extract_model(src, path, ins, outs, check_model=False)
     m = onnx.load(path)
@@ -136,7 +137,7 @@ for p, (lo, hi, ins, outs) in enumerate(part_io):
     manifest.append("part " + name)
     parts.append(path)
 
-with open(os.path.join(out_dir, "htdemucs_parts.txt"), "w") as f:
+with open(os.path.join(out_dir, f"{base}_parts.txt"), "w") as f:
     f.write("\n".join(manifest) + "\n")
 
 # Equivalence check (same random input as the shape probe).

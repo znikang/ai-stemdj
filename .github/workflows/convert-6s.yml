@@ -1,0 +1,44 @@
+name: Convert ONNX model (htdemucs_6s)
+
+# Exports htdemucs_6s (6 stems: + guitar, piano) to ONNX with the STFT moved outside the graph
+# (sevagh/demucs.onnx approach) and publishes it as release "models".
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [".github/workflows/convert-6s.yml"]
+
+permissions:
+  contents: write
+
+jobs:
+  convert:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install PyTorch + demucs-for-onnx
+        run: |
+          git clone https://github.com/sevagh/demucs.onnx /tmp/donnx
+          git -C /tmp/donnx checkout 81fa192e6fcc88e35e887f6e6ccce91227f4e6f5
+          pip install torch==2.4.1 torchaudio==2.4.1 --index-url https://download.pytorch.org/whl/cpu
+          pip install "numpy<2" onnx==1.16.2 onnxruntime==1.20.0
+          pip install -e /tmp/donnx/demucs-for-onnx
+      - name: Export htdemucs to ONNX
+        run: |
+          python /tmp/donnx/scripts/convert-pth-to-onnx.py /tmp/models --six-source
+          ls -la /tmp/models
+          test -s /tmp/models/htdemucs_6s.onnx
+      - name: Verify against PyTorch
+        run: python .github/scripts/verify_onnx.py /tmp/models/htdemucs_6s.onnx htdemucs_6s
+      - name: Split into 16 parts (NPU compiles each part separately)
+        run: |
+          python .github/scripts/split_onnx.py /tmp/models/htdemucs_6s.onnx /tmp/models 16
+      - name: Publish to release "models"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload models /tmp/models/htdemucs_6s_parts.txt /tmp/models/htdemucs_6s.part*.onnx --clobber

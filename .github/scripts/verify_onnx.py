@@ -15,7 +15,7 @@ for i in sess.get_inputs():
 for o in sess.get_outputs():
     print("output", o.name, o.shape, o.type)
 
-model = get_model("htdemucs")
+model = get_model(sys.argv[2] if len(sys.argv) > 2 else "htdemucs")
 core = model.models[0] if hasattr(model, "models") else model
 core.eval()
 length = int(core.segment * core.samplerate)
