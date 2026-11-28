@@ -230,6 +230,11 @@ private fun EngineSelector(state: DjUiState, vm: DjViewModel) {
                         TextButton(onClick = { vm.testNpu(full = true) }, enabled = !t.running) { Text("完整重測") }
                     }
                 }
+                if (vm.hasRoformer()) {
+                    OutlinedButton(onClick = { vm.testRoformer() }, enabled = !t.running) {
+                        Text("測試 RoFormer（6 軌，約 15–30 分鐘）")
+                    }
+                }
                 if (t.running) LinearProgressIndicator(Modifier.fillMaxWidth())
                 if (t.progress.isNotEmpty()) Text(t.progress, style = MaterialTheme.typography.bodySmall)
                 for (line in t.lines) Text(line, style = MaterialTheme.typography.bodySmall)

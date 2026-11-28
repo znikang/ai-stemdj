@@ -415,9 +415,10 @@ std::string OnnxBackend::probePart(const std::string& manifestPath, int part, co
         so.SetIntraOpNumThreads(std::max(1, o.intraOpThreads));
         so.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
         so.DisableCpuMemArena();
-        appendQnn(env, so, o, qnnProviderOptions(o), report);
+        so.DisableMemPattern();
+        if (!o.cpuOnly) appendQnn(env, so, o, qnnProviderOptions(o), report);
         // Cache the compiled graph where normal loads look for it.
-        const std::string base = ctxBaseFor(o, manifestPath);
+        const std::string base = o.cpuOnly ? "" : ctxBaseFor(o, manifestPath);
         const std::string ctx = base.empty() ? "" : ctxFile(base, part);
         if (!ctx.empty()) {
             std::remove(ctx.c_str());
@@ -429,8 +430,44 @@ std::string OnnxBackend::probePart(const std::string& manifestPath, int part, co
         if (!ctx.empty()) report += fileExists(ctx) ? "cached compiled graph\n" : "compiled graph NOT cached\n";
         const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         sink.step("part session ok");
-        char buf[96];
-        std::snprintf(buf, sizeof buf, "RESULT npu=1 part=%d load=%.1f\n", part, secs);
+        double runSecs = -1;
+        if (o.benchRun) {
+            // Zero inputs of the (static) input shapes; first run warms up, second is timed.
+            Ort::AllocatorWithDefaultOptions alloc;
+            Ort::MemoryInfo mem = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+            std::vector<std::string> inNames, outNames;
+            std::vector<std::vector<float>> bufs;
+            std::vector<Ort::Value> inputs;
+            for (size_t k = 0; k < sess.GetInputCount(); ++k) {
+                inNames.push_back(sess.GetInputNameAllocated(k, alloc).get());
+                auto shape = sess.GetInputTypeInfo(k).GetTensorTypeAndShapeInfo().GetShape();
+                size_t count = 1;
+                for (auto& d : shape) {
+                    if (d < 0) d = 1;
+                    count *= static_cast<size_t>(d);
+                }
+                bufs.emplace_back(count, 0.0f);
+                inputs.push_back(Ort::Value::CreateTensor<float>(mem, bufs.back().data(), count, shape.data(), shape.size()));
+            }
+            for (size_t k = 0; k < sess.GetOutputCount(); ++k)
+                outNames.push_back(sess.GetOutputNameAllocated(k, alloc).get());
+            std::vector<const char*> inP, outP;
+            for (auto& n : inNames) inP.push_back(n.c_str());
+            for (auto& n : outNames) outP.push_back(n.c_str());
+            sink.step("part bench: warm-up run");
+            sess.Run(Ort::RunOptions{nullptr}, inP.data(), inputs.data(), inputs.size(), outP.data(), outP.size());
+            sink.step("part bench: timed run");
+            const auto r0 = std::chrono::steady_clock::now();
+            sess.Run(Ort::RunOptions{nullptr}, inP.data(), inputs.data(), inputs.size(), outP.data(), outP.size());
+            runSecs = std::chrono::duration<double>(std::chrono::steady_clock::now() - r0).count();
+            sink.step("part bench done");
+        }
+        char buf[128];
+        if (runSecs >= 0)
+            std::snprintf(buf, sizeof buf, "RESULT npu=%d part=%d load=%.1f run=%.3f\n", o.cpuOnly ? 0 : 1, part,
+                          secs, runSecs);
+        else
+            std::snprintf(buf, sizeof buf, "RESULT npu=1 part=%d load=%.1f\n", part, secs);
         report = buf + report;
     } catch (const std::exception& e) {
         sink.step(std::string("part exception: ") + e.what());

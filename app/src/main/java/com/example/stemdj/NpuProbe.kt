@@ -23,6 +23,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 /** Pseudo-config: run the tiny Conv+Add model (is the NPU reachable at all?). */
 const val NPU_TINY = "TINY"
 const val NPU_TINY_ASSET = "tiny_npu_check.onnx"
+const val ROFORMER_MANIFEST = "roformer_parts.txt"
 
 /**
  * QNN provider options tried by "測試 NPU", most conservative first. The
@@ -61,7 +62,9 @@ class NpuProbeService : Service() {
             if (config == NPU_TINY) {
                 NativeBridge.probeTiny(app.native, app.repo.ensureAsset(NPU_TINY_ASSET).path)
             } else {
-                NativeBridge.probeNpu(app.native, app.repo.ensureModel(Engine.NPU).path, config)
+                val model = if (config.contains("stemdj_model=roformer")) app.repo.ensureManifest(ROFORMER_MANIFEST).path
+                            else app.repo.ensureModel(Engine.NPU).path
+                NativeBridge.probeNpu(app.native, model, config)
             }
         } catch (e: Exception) {
             "RESULT error=${e.message ?: e.javaClass.simpleName}"

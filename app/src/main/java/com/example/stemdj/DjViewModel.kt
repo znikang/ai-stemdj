@@ -195,6 +195,94 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /**
+     * BS-RoFormer SW feasibility test: every part is compiled for the NPU and
+     * run once in its own probe process; a few representative parts are also
+     * timed on the CPU. Estimates the time per chunk for NPU+CPU vs CPU only.
+     */
+    fun testRoformer() {
+        if (_state.value.npuTest.running) return
+        _state.update { it.copy(npuTest = NpuTest(running = true, progress = "準備 RoFormer 模型（第一次要複製約 350 MB）…")) }
+        viewModelScope.launch {
+            val app = getApplication<StemDJApp>()
+            val lines = mutableListOf<String>()
+            val details = StringBuilder()
+            fun publish() = _state.update {
+                it.copy(npuTest = it.npuTest.copy(lines = lines.toList(), details = details.toString()))
+            }
+            fun num(r: String, key: String) =
+                Regex("$key=([0-9.]+)").find(r.lineSequence().first())?.groupValues?.get(1)?.toFloatOrNull()
+            suspend fun run(title: String, cfg: String, timeoutMs: Long): String {
+                val r = withLiveStatus(title) { NpuProber.probe(app, cfg, timeoutMs) }
+                details.append("=== $title: $cfg\n").append(r.take(4000)).append("\n")
+                return r
+            }
+            try {
+                val manifest = withContext(Dispatchers.IO) { repo.ensureManifest(ROFORMER_MANIFEST, "RoFormer") }
+                val info = withContext(Dispatchers.IO) { manifest.readLines() }
+                val nParts = info.count { it.startsWith("part ") }
+                val frames = info.firstOrNull { it.startsWith("frames ") }?.substringAfter(' ')?.trim()?.toIntOrNull() ?: 512
+                val hop = info.firstOrNull { it.startsWith("stft ") }?.split(" ")?.getOrNull(2)?.toIntOrNull() ?: 512
+                val chunkSec = (frames - 1) * hop / 44100f
+                val stems = info.firstOrNull { it.startsWith("stems ") }?.split(" ")?.drop(1).orEmpty()
+                val depth = nParts - 1 - stems.size
+                fun kind(i: Int) = when { i == 0 -> "輸入"; i <= depth -> "層 $i"; else -> "遮罩 ${stems.getOrElse(i - depth - 1) { "?" }}" }
+                lines += "RoFormer：$nParts 塊（${depth} 層 transformer、${stems.size} 個遮罩頭），每段 %.1f 秒音訊".format(chunkSec)
+                publish()
+
+                val base = NPU_CONFIGS[0] + ";stemdj_model=roformer;stemdj_bench=1"
+                // CPU reference: input, one layer, one head (the others are identical in size).
+                val cpuBase = "stemdj_model=roformer;stemdj_bench=1;stemdj_cpu=1"
+                val cpuTime = FloatArray(nParts) { -1f }
+                for ((i, label) in listOf(0 to "輸入", 1 to "一層", depth + 1 to "一個遮罩頭")) {
+                    val r = run("CPU 計時：$label", "$cpuBase;stemdj_only_part=$i", 5 * 60_000L)
+                    val t = num(r, "run")
+                    lines += "CPU $label：" + (t?.let { "%.2f 秒".format(it) } ?: summarizeProbe(r))
+                    publish()
+                    if (t != null) cpuTime[i] = t
+                }
+                val cpuLayer = cpuTime[1]
+                val cpuHead = cpuTime[depth + 1]
+                fun cpuEst(i: Int) = when { i == 0 -> cpuTime[0]; i <= depth -> cpuLayer; else -> cpuHead }
+                val cpuTotal = (0 until nParts).sumOf { cpuEst(it).toDouble() }.toFloat()
+
+                var npuTotal = 0f
+                var onNpu = 0
+                for (i in 0 until nParts) {
+                    val r = run("NPU 第 ${i + 1}/$nParts 塊（${kind(i)}）", "$base;stemdj_only_part=$i", 8 * 60_000L)
+                    val t = num(r, "run")
+                    if (r.startsWith("RESULT npu=1") && t != null) {
+                        onNpu++
+                        npuTotal += t
+                        lines += "NPU 第 ${i + 1} 塊（${kind(i)}）：✓ 編譯 ${num(r, "load")} 秒，執行 %.3f 秒".format(t)
+                    } else {
+                        npuTotal += maxOf(0f, cpuEst(i))
+                        lines += "NPU 第 ${i + 1} 塊（${kind(i)}）：" + summarizeProbe(r) + "（改用 CPU）"
+                    }
+                    publish()
+                }
+                val overlap = 1.25f  // chunks overlap ~20 %
+                fun rt(t: Float) = if (t > 0f) chunkSec / (t * overlap) else 0f
+                lines += "── 估計每段 %.1f 秒音訊：".format(chunkSec)
+                lines += "純 CPU：%.1f 秒（≈ %.2f 倍即時）".format(cpuTotal, rt(cpuTotal))
+                lines += "NPU $onNpu/$nParts 塊 + 其餘 CPU：%.1f 秒（≈ %.2f 倍即時）".format(npuTotal, rt(npuTotal))
+                if (onNpu > 0) {
+                    val okParts = (0 until nParts).filter { i -> lines.any { it.startsWith("NPU 第 ${i + 1} 塊") && it.contains("✓") } }
+                    Settings.setRoformerParts(app, "$nParts:${okParts.joinToString(",")}")
+                }
+            } catch (e: Exception) {
+                lines += "錯誤：${e.message ?: e.javaClass.simpleName}"
+            }
+            android.util.Log.i("StemDJ", "RoFormer test done | " + lines.joinToString(" | "))
+            _state.update {
+                it.copy(npuTest = NpuTest(running = false, progress = "RoFormer 測試完成",
+                    lines = lines.toList(), details = details.toString(), ok = it.npuTest.ok))
+            }
+        }
+    }
+
+    fun hasRoformer(): Boolean = repo.hasAsset(ROFORMER_MANIFEST)
+
     /** Runs [block] while showing elapsed time and the probe's current step every 2 s. */
     private suspend fun <T> withLiveStatus(title: String, block: suspend () -> T): T = coroutineScope {
         val app = getApplication<StemDJApp>()

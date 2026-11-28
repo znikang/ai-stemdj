@@ -65,6 +65,12 @@ void applyStemdjKeys(OnnxOptions& o, int* onlyPart) {
             if (o.npuParts.empty()) o.npuParts.push_back(-1);  // explicit "none"
         } else if (kv.first == "stemdj_only_part") {
             if (onlyPart) *onlyPart = std::atoi(kv.second.c_str());
+        } else if (kv.first == "stemdj_bench") {
+            o.benchRun = kv.second == "1";
+        } else if (kv.first == "stemdj_cpu") {
+            o.cpuOnly = kv.second == "1";
+        } else if (kv.first.rfind("stemdj_", 0) == 0) {
+            // app-level keys (e.g. stemdj_model): never pass them to QNN
         } else {
             rest.push_back(kv);
         }

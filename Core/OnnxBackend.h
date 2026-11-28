@@ -36,6 +36,10 @@ struct OnnxOptions {
     // If set, every ORT/QNN log line (INFO+) and each load step is appended and
     // flushed here, so the trail survives a native crash inside QNN.
     std::string logFile;
+    // probePart only: run the part once on zero inputs and report its time
+    // ("run=<s>"), and/or skip QNN to time it on the CPU.
+    bool benchRun = false;
+    bool cpuOnly = false;
 };
 
 class OnnxBackend : public SeparatorBackend {

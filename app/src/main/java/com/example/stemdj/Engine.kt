@@ -45,4 +45,9 @@ object Settings {
     fun exportMp3(c: Context): Boolean = prefs(c).getBoolean("exportMp3", true)
 
     fun setExportMp3(c: Context, v: Boolean) = prefs(c).edit().putBoolean("exportMp3", v).apply()
+
+    /** RoFormer per-part NPU results "<nParts>:<ok parts>". */
+    fun roformerParts(c: Context): String? = prefs(c).getString("roformerParts", null)
+
+    fun setRoformerParts(c: Context, v: String?) = prefs(c).edit().putString("roformerParts", v).apply()
 }

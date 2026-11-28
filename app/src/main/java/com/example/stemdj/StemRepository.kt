@@ -59,14 +59,23 @@ class StemRepository(private val context: Context) {
      * A ".txt" model is a split-model manifest: its "part" files are copied too.
      */
     fun ensureModel(engine: Engine): File {
-        val main = ensureAsset(engine.modelAsset, engine.label)
+        val main = ensureManifest(engine.modelAsset, engine.label)
+        if (main.name.endsWith(".txt")) File(main.parentFile, "htdemucs.onnx").delete()  // unsplit model from older builds
+        return main
+    }
+
+    /** Copies a model (a ".txt" manifest also copies its "part" files). Blocking. */
+    fun ensureManifest(asset: String, label: String = asset): File {
+        val main = ensureAsset(asset, label)
         if (main.name.endsWith(".txt")) {
             main.readLines().filter { it.startsWith("part ") }
-                .forEach { ensureAsset(it.removePrefix("part ").trim(), engine.label) }
-            File(main.parentFile, "htdemucs.onnx").delete()  // unsplit model from older builds
+                .forEach { ensureAsset(it.removePrefix("part ").trim(), label) }
         }
         return main
     }
+
+    fun hasAsset(asset: String): Boolean =
+        runCatching { context.assets.openFd(asset).use { true } }.getOrDefault(false)
 
     /** Copies an asset to files/models on first use (or when its size changed). Blocking. */
     fun ensureAsset(asset: String, label: String = asset): File {

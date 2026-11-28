@@ -36,6 +36,9 @@ jobs:
           curl -L --fail --retry 3 -o app/src/main/assets/ggml-model-htdemucs-4s-f16.bin "$MODEL_URL"
           gh release download models -p "htdemucs.part*.onnx" -p htdemucs_parts.txt -p tiny_npu_check.onnx \
             -D app/src/main/assets --clobber
+          # BS-RoFormer SW (6 stems, ~350 MB fp16) when it has been converted.
+          gh release download models-roformer -p "roformer_p*.onnx" -p roformer_parts.txt \
+            -D app/src/main/assets --clobber || echo "no RoFormer model yet"
           ls -lh app/src/main/assets/
 
       - name: Build debug APK
