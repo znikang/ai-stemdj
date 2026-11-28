@@ -11,6 +11,7 @@ permissions:
 env:
   MODEL_URL: https://huggingface.co/datasets/Retrobear/demucs.cpp/resolve/main/ggml-model-htdemucs-4s-f16.bin
   DEMUCS_COMMIT: 4edae497a114de1ccb17ac9b4a2b8fc0144714d7
+  ORT_VERSION: 1.20.0
 
 jobs:
   build:
@@ -28,9 +29,12 @@ jobs:
         with:
           gradle-version: 8.11.1
 
-      - name: Download separation model (~81 MB)
+      - name: Download separation models (demucs.cpp ~81 MB, ONNX ~166 MB)
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           curl -L --fail --retry 3 -o app/src/main/assets/ggml-model-htdemucs-4s-f16.bin "$MODEL_URL"
+          gh release download models -p htdemucs.onnx -D app/src/main/assets --clobber
           ls -lh app/src/main/assets/
 
       - name: Build debug APK
@@ -62,12 +66,18 @@ jobs:
       - name: Unit tests (ASan/UBSan/TSan)
         run: cd Tests && CXX=g++ ./run_tests.sh
 
-      - name: Fetch demucs.cpp, model, ffmpeg
+      - name: Fetch demucs.cpp, models, ONNX Runtime, ffmpeg
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           git clone https://github.com/sevagh/demucs.cpp /tmp/demucs
           git -C /tmp/demucs checkout "$DEMUCS_COMMIT"
           git -C /tmp/demucs submodule update --init vendor/eigen
           curl -L --fail --retry 3 -o /tmp/model.bin "$MODEL_URL"
+          curl -L --fail --retry 3 -o /tmp/ort.tgz \
+            https://github.com/microsoft/onnxruntime/releases/download/v$ORT_VERSION/onnxruntime-linux-x64-$ORT_VERSION.tgz
+          mkdir -p /tmp/ort && tar xzf /tmp/ort.tgz -C /tmp/ort --strip-components=1
+          gh release download models -p htdemucs.onnx -D /tmp --clobber
           sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
 
       - name: Make 30 s test clip
@@ -79,11 +89,12 @@ jobs:
             -filter_complex "[0][1][2]amix=inputs=3:normalize=0,volume=0.5" \
             -ar 44100 -ac 2 -c:a pcm_s16le /tmp/in.wav
 
-      - name: Build real-model test (ASan/UBSan)
+      - name: Build real-model test (ASan/UBSan, both engines)
         run: |
           g++ -std=c++17 -O2 -g -w -fopenmp -fsanitize=address,undefined -fno-omit-frame-pointer \
-            -I/tmp/demucs/src -I/tmp/demucs/vendor/eigen -ICore \
-            Tests/separate_real.cpp Core/*.cpp /tmp/demucs/src/*.cpp -o separate_real
+            -DSTEMDJ_WITH_ONNX -I/tmp/demucs/src -I/tmp/demucs/vendor/eigen -I/tmp/ort/include -ICore \
+            Tests/separate_real.cpp Core/*.cpp Core/third_party/demucs_onnx/*.cpp /tmp/demucs/src/*.cpp \
+            -L/tmp/ort/lib -lonnxruntime -Wl,-rpath,/tmp/ort/lib -o separate_real
 
       - name: Separate with the real model
         env:
@@ -92,8 +103,9 @@ jobs:
         run: |
           nproc
           mkdir -p /tmp/out1 /tmp/outN
-          echo "=== 1 thread (old behaviour)"; ./separate_real /tmp/model.bin /tmp/in.wav /tmp/out1 1
-          echo "=== $(nproc) threads";        ./separate_real /tmp/model.bin /tmp/in.wav /tmp/outN $(nproc)
+          mkdir -p /tmp/outO
+          echo "=== demucs.cpp, 2 windows"; ./separate_real /tmp/model.bin /tmp/in.wav /tmp/outN 2
+          echo "=== ONNX Runtime";          ./separate_real /tmp/htdemucs.onnx /tmp/in.wav /tmp/outO 1 12 6 onnx
 
   # Peak memory and speed per number of parallel windows (no sanitizers),
   # used to size the thread count on phones.
@@ -102,12 +114,18 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v5
-      - name: Fetch demucs.cpp, model, ffmpeg
+      - name: Fetch demucs.cpp, models, ONNX Runtime, ffmpeg
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           git clone https://github.com/sevagh/demucs.cpp /tmp/demucs
           git -C /tmp/demucs checkout "$DEMUCS_COMMIT"
           git -C /tmp/demucs submodule update --init vendor/eigen
           curl -L --fail --retry 3 -o /tmp/model.bin "$MODEL_URL"
+          curl -L --fail --retry 3 -o /tmp/ort.tgz \
+            https://github.com/microsoft/onnxruntime/releases/download/v$ORT_VERSION/onnxruntime-linux-x64-$ORT_VERSION.tgz
+          mkdir -p /tmp/ort && tar xzf /tmp/ort.tgz -C /tmp/ort --strip-components=1
+          gh release download models -p htdemucs.onnx -D /tmp --clobber
           sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
       - name: Make 80 s test clip
         run: |
@@ -117,15 +135,17 @@ jobs:
             -filter_complex "[0][1]amix=inputs=2" -ar 44100 -ac 2 -c:a pcm_s16le /tmp/in.wav
       - name: Build (-O3, like the app)
         run: |
-          g++ -std=c++17 -O3 -DNDEBUG -w -fopenmp \
-            -I/tmp/demucs/src -I/tmp/demucs/vendor/eigen -ICore \
-            Tests/separate_real.cpp Core/*.cpp /tmp/demucs/src/*.cpp -o sep
-      - name: Profile 1 / 2 / 4 parallel windows (20 s windows, like a phone)
+          g++ -std=c++17 -O3 -DNDEBUG -w -fopenmp -DSTEMDJ_WITH_ONNX \
+            -I/tmp/demucs/src -I/tmp/demucs/vendor/eigen -I/tmp/ort/include -ICore \
+            Tests/separate_real.cpp Core/*.cpp Core/third_party/demucs_onnx/*.cpp /tmp/demucs/src/*.cpp \
+            -L/tmp/ort/lib -lonnxruntime -Wl,-rpath,/tmp/ort/lib -o sep
+      - name: Profile engines (80 s clip, 20 s windows like a phone)
         run: |
-          for t in 1 2 4; do
-            mkdir -p /tmp/o$t
-            ./sep /tmp/model.bin /tmp/in.wav /tmp/o$t $t 20 20 | grep -E "separated|OK"
-          done
+          nproc
+          mkdir -p /tmp/oo /tmp/o1 /tmp/o2
+          ./sep /tmp/htdemucs.onnx /tmp/in.wav /tmp/oo 1 20 20 onnx | grep -E "separated|OK"
+          ./sep /tmp/model.bin /tmp/in.wav /tmp/o1 1 20 20 cpp | grep -E "separated|OK"
+          ./sep /tmp/model.bin /tmp/in.wav /tmp/o2 2 20 20 cpp | grep -E "separated|OK"
 
   # Install the APK on an emulator, import an MP3, and capture what happens.
   emulator-test:

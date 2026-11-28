@@ -12,6 +12,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
@@ -32,7 +33,7 @@ import java.util.concurrent.atomic.AtomicInteger
 
 sealed interface SepState {
     data class Running(val stage: String, val progress: Float) : SepState
-    data object Done : SepState
+    data class Done(val seconds: Float) : SepState
     data class Failed(val message: String) : SepState
 }
 
@@ -50,7 +51,8 @@ object SeparationStatus {
  */
 class SeparationService : Service() {
 
-    private data class Job(val uri: Uri, val key: String, val title: String)
+    /** [key] is the status key (song key + engine). */
+    private data class Job(val uri: Uri, val songKey: String, val key: String, val title: String, val engine: Engine)
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val queue = Channel<Job>(Channel.UNLIMITED)
@@ -78,19 +80,22 @@ class SeparationService : Service() {
         // Must call startForeground promptly after startForegroundService().
         val foreground = goForeground(buildNotification("準備中…", 0f))
         val uri = intent?.data
-        val key = intent?.getStringExtra(EXTRA_KEY)
+        val songKey = intent?.getStringExtra(EXTRA_KEY)
+        val engine = intent?.getStringExtra(EXTRA_ENGINE)
+            ?.let { runCatching { Engine.valueOf(it) }.getOrNull() } ?: Engine.ONNX
+        val key = songKey?.let { StemRepository.statusKey(it, engine) }
         if (!foreground) {
             key?.let { SeparationStatus.set(it, SepState.Failed("系統不允許背景分軌服務")) }
             if (pending.get() == 0) stopSelf(startId)
             return START_NOT_STICKY
         }
-        if (uri == null || key == null) {
+        if (uri == null || songKey == null || key == null) {
             if (pending.get() == 0) stopSelf(startId)
             return START_NOT_STICKY
         }
         pending.incrementAndGet()
         SeparationStatus.set(key, SepState.Running("排隊中", 0f))
-        queue.trySend(Job(uri, key, intent.getStringExtra(EXTRA_TITLE) ?: ""))
+        queue.trySend(Job(uri, songKey, key, intent.getStringExtra(EXTRA_TITLE) ?: "", engine))
         return START_NOT_STICKY
     }
 
@@ -102,14 +107,15 @@ class SeparationService : Service() {
         val wakeLock = (getSystemService(POWER_SERVICE) as PowerManager)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "StemDJ:separation")
         wakeLock.acquire(60 * 60 * 1000L) // safety timeout: 1 h
-        val inputWav = File(cacheDir, "${job.key}-input.wav")
+        val inputWav = File(cacheDir, "${job.songKey}-input.wav")
+        val t0 = SystemClock.elapsedRealtime()
 
         fun report(stage: String, p: Float) {
             SeparationStatus.set(job.key, SepState.Running(stage, p))
             val pct = (p * 100).toInt()
             if (pct != lastNotifiedPct) { // notifications are rate-limited by the system
                 lastNotifiedPct = pct
-                CrashReporter.breadcrumb(this, "${job.title}：$stage $pct%")
+                CrashReporter.breadcrumb(this, "${job.title}（${job.engine.label}）：$stage $pct%")
                 getSystemService(NotificationManager::class.java)
                     .notify(NOTIFICATION_ID, buildNotification("${job.title}：$stage $pct%", p))
             }
@@ -117,20 +123,20 @@ class SeparationService : Service() {
 
         try {
             report("載入模型", 0f)
-            val model = repo.ensureModel()
-            if (!NativeBridge.loadModel(app.native, model.path)) error("模型載入失敗")
+            val model = repo.ensureModel(job.engine)
+            NativeBridge.loadModel(app.native, job.engine.id, model.path)?.let { error(it) }
 
             AudioDecoder.decodeToWav(this, job.uri, inputWav, { cancelRequested.get() }) { p ->
                 report("解碼", 0.05f * p)
             }
             if (cancelRequested.get()) throw CancellationException()
 
-            val outDir = repo.stemDir(job.key).apply { mkdirs() }
-            val err = NativeBridge.separate(app.native, inputWav.path, outDir.path, ProgressListener { p ->
+            val outDir = repo.stemDir(job.songKey, job.engine).apply { mkdirs() }
+            val err = NativeBridge.separate(app.native, job.engine.id, inputWav.path, outDir.path, ProgressListener { p ->
                 report("分軌中", 0.05f + 0.95f * p)
             })
             when (err) {
-                null -> SeparationStatus.set(job.key, SepState.Done)
+                null -> SeparationStatus.set(job.key, SepState.Done((SystemClock.elapsedRealtime() - t0) / 1000f))
                 "cancelled" -> SeparationStatus.set(job.key, SepState.Failed("已取消"))
                 else -> SeparationStatus.set(job.key, SepState.Failed(err))
             }
@@ -224,13 +230,16 @@ class SeparationService : Service() {
         private const val ACTION_CANCEL = "com.example.stemdj.CANCEL"
         private const val EXTRA_KEY = "key"
         private const val EXTRA_TITLE = "title"
+        private const val EXTRA_ENGINE = "engine"
 
-        fun enqueue(context: Context, uri: Uri, key: String, title: String) {
+        /** [key] is the song key; the status is published under statusKey(key, engine). */
+        fun enqueue(context: Context, uri: Uri, key: String, title: String, engine: Engine) {
             val i = Intent(context, SeparationService::class.java)
                 .setData(uri)
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 .putExtra(EXTRA_KEY, key)
                 .putExtra(EXTRA_TITLE, title)
+                .putExtra(EXTRA_ENGINE, engine.name)
             ContextCompat.startForegroundService(context, i)
         }
 

@@ -14,7 +14,7 @@ adb shell run-as $PKG mkdir -p files
 adb shell run-as $PKG cp /data/local/tmp/test.mp3 files/test.mp3
 adb logcat -c
 
-adb shell am start -W -n $PKG/.MainActivity --es debug_import test.mp3
+adb shell am start -W -n $PKG/.MainActivity --es debug_import test.mp3 --es debug_engine "${ENGINE:-ONNX}"
 sleep 5
 
 result=TIMEOUT

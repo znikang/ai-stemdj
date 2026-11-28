@@ -16,7 +16,10 @@ enum class DeckStatus { Empty, Separating, Loading, Ready, Error }
 
 data class DeckUi(
     val title: String = "",
-    val key: String? = null,
+    val key: String? = null,          // song key (cache)
+    val uri: Uri? = null,
+    val engine: Engine? = null,       // engine that produced the loaded stems
+    val sepSeconds: Float? = null,    // separation time, null = loaded from cache
     val status: DeckStatus = DeckStatus.Empty,
     val stage: String = "",
     val progress: Float = 0f,
@@ -34,13 +37,14 @@ data class DeckUi(
 data class DjUiState(
     val decks: List<DeckUi> = List(2) { DeckUi() },
     val crossfader: Float = 0.5f,
+    val engine: Engine = Engine.ONNX,
 )
 
 class DjViewModel(app: Application) : AndroidViewModel(app) {
 
     private val h = (app as StemDJApp).native
     private val repo = (app as StemDJApp).repo
-    private val _state = MutableStateFlow(DjUiState())
+    private val _state = MutableStateFlow(DjUiState(engine = Settings.engine(app)))
     val state: StateFlow<DjUiState> = _state
 
     init {
@@ -64,9 +68,10 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
                     val deck = _state.value.decks[d]
                     if (deck.status != DeckStatus.Separating) continue
                     val key = deck.key ?: continue
-                    when (val s = states[key]) {
+                    val engine = deck.engine ?: continue
+                    when (val s = states[StemRepository.statusKey(key, engine)]) {
                         is SepState.Running -> updateDeck(d) { it.copy(stage = s.stage, progress = s.progress) }
-                        SepState.Done -> loadDeck(d, key)
+                        is SepState.Done -> loadDeck(d, key, engine, s.seconds)
                         is SepState.Failed -> updateDeck(d) { it.copy(status = DeckStatus.Error, error = s.message) }
                         null -> {}
                     }
@@ -75,19 +80,25 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun importTrack(deck: Int, uri: Uri) {
+    fun setEngine(e: Engine) {
+        Settings.setEngine(getApplication(), e)
+        _state.update { it.copy(engine = e) }
+    }
+
+    /** Imports [uri] into [deck], separating with [engine] (default: the selected one). */
+    fun importTrack(deck: Int, uri: Uri, engine: Engine = _state.value.engine) {
         NativeBridge.setPlaying(h, deck, false)
-        updateDeck(deck) { DeckUi(status = DeckStatus.Loading, stage = "讀取檔案") }
+        updateDeck(deck) { DeckUi(status = DeckStatus.Loading, stage = "讀取檔案", uri = uri, engine = engine) }
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val key = repo.keyFor(uri)
                 val title = repo.displayName(uri)
                 updateDeck(deck) { it.copy(title = title, key = key) }
-                if (repo.isSeparated(key)) {
-                    loadDeck(deck, key) // cached: instant
+                if (repo.isSeparated(key, engine)) {
+                    loadDeck(deck, key, engine, null) // cached: instant
                 } else {
                     updateDeck(deck) { it.copy(status = DeckStatus.Separating, stage = "排隊中", progress = 0f) }
-                    SeparationService.enqueue(getApplication(), uri, key, title)
+                    SeparationService.enqueue(getApplication(), uri, key, title, engine)
                 }
             } catch (e: Exception) {
                 updateDeck(deck) { it.copy(status = DeckStatus.Error, error = e.message ?: "無法讀取檔案") }
@@ -97,10 +108,10 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
 
     fun cancelSeparation() = SeparationService.cancelCurrent(getApplication())
 
-    private fun loadDeck(deck: Int, key: String) {
-        updateDeck(deck) { it.copy(status = DeckStatus.Loading, stage = "載入 stems") }
+    private fun loadDeck(deck: Int, key: String, engine: Engine, sepSeconds: Float?) {
+        updateDeck(deck) { it.copy(status = DeckStatus.Loading, stage = "載入 stems", sepSeconds = sepSeconds) }
         viewModelScope.launch(Dispatchers.IO) {
-            val paths = repo.stemFiles(key).map { it.path }.toTypedArray()
+            val paths = repo.stemFiles(key, engine).map { it.path }.toTypedArray()
             val app = getApplication<StemDJApp>()
             CrashReporter.breadcrumb(app, "載入 stems 到 Deck ${'A' + deck}")
             val err = try {
@@ -108,7 +119,8 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
             } finally {
                 CrashReporter.clearBreadcrumb(app)
             }
-            if (_state.value.decks[deck].key != key) return@launch // user picked another song meanwhile
+            val now = _state.value.decks[deck]
+            if (now.key != key || now.engine != engine) return@launch // user picked another song meanwhile
             if (err == null) {
                 for (s in 0..3) {
                     NativeBridge.setStemMute(h, deck, s, false)

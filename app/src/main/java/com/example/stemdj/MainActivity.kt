@@ -80,13 +80,16 @@ class MainActivity : ComponentActivity() {
     }
 
     /**
-     * Debug builds only: `adb shell am start -n com.example.stemdj/.MainActivity --es debug_import song.mp3`
+     * Debug builds only: `adb shell am start -n com.example.stemdj/.MainActivity --es debug_import song.mp3 [--es debug_engine ONNX]`
      * imports files/song.mp3 into Deck A. Used by the automated emulator test.
      */
     private fun handleDebugImport(intent: Intent?) {
         val name = intent?.getStringExtra("debug_import") ?: return
         if (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE == 0) return
-        vm.importTrack(0, Uri.fromFile(File(filesDir, name)))
+        // optional: --es debug_engine ONNX|DEMUCS_CPP
+        val engine = intent?.getStringExtra("debug_engine")
+            ?.let { runCatching { Engine.valueOf(it) }.getOrNull() } ?: vm.state.value.engine
+        vm.importTrack(0, Uri.fromFile(File(filesDir, name)), engine)
     }
 
     // MVP: audio runs while the app is visible. Background playback would need
@@ -145,8 +148,9 @@ fun DjScreen(vm: DjViewModel = viewModel()) {
             Modifier.fillMaxSize().padding(padding).padding(12.dp).verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            EngineSelector(state.engine, vm::setEngine)
             state.decks.forEachIndexed { i, deck ->
-                DeckCard(i, deck, vm, onImport = { pickers[i].launch(arrayOf("audio/*")) })
+                DeckCard(i, deck, state.engine, vm, onImport = { pickers[i].launch(arrayOf("audio/*")) })
             }
             Card(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(12.dp)) {
@@ -164,7 +168,25 @@ fun DjScreen(vm: DjViewModel = viewModel()) {
 }
 
 @Composable
-private fun DeckCard(index: Int, d: DeckUi, vm: DjViewModel, onImport: () -> Unit) {
+private fun EngineSelector(current: Engine, onSelect: (Engine) -> Unit) {
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(12.dp)) {
+            Text("分軌引擎", style = MaterialTheme.typography.titleSmall)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                for (e in Engine.entries) {
+                    FilterChip(selected = e == current, onClick = { onSelect(e) }, label = { Text(e.label) })
+                }
+            }
+            Text(
+                "新匯入的歌會用選取的引擎分軌；兩個引擎的結果分開快取，可以互相比較。",
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
+    }
+}
+
+@Composable
+private fun DeckCard(index: Int, d: DeckUi, current: Engine, vm: DjViewModel, onImport: () -> Unit) {
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -193,7 +215,22 @@ private fun DeckCard(index: Int, d: DeckUi, vm: DjViewModel, onImport: () -> Uni
                     Text(d.stage)
                 }
                 DeckStatus.Error -> Text("錯誤：${d.error}", color = MaterialTheme.colorScheme.error)
-                DeckStatus.Ready -> DeckControls(index, d, vm)
+                DeckStatus.Ready -> {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            "${d.engine?.label ?: ""} · " +
+                                (d.sepSeconds?.let { "分軌耗時 ${fmt(it)}" } ?: "已快取"),
+                            style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f),
+                        )
+                        val uri = d.uri
+                        if (uri != null && d.engine != current) {
+                            TextButton(onClick = { vm.importTrack(index, uri, current) }) {
+                                Text("用 ${current.label} 分軌")
+                            }
+                        }
+                    }
+                    DeckControls(index, d, vm)
+                }
             }
         }
     }

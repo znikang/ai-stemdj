@@ -29,6 +29,36 @@ target_compile_options(demucs PRIVATE
 target_compile_definitions(demucs PRIVATE NDEBUG)  # Eigen bounds checks off: big speedup
 target_link_options(demucs PUBLIC -fopenmp -static-openmp)
 
+# ---------------------------------------------------------------- ONNX Runtime
+# Headers + libonnxruntime.so come from the official Android AAR on Maven
+# Central (same version as the Gradle dependency that packages the .so).
+set(ORT_VERSION 1.20.0)
+set(ORT_DIR ${CMAKE_BINARY_DIR}/onnxruntime-android-${ORT_VERSION})
+if(NOT EXISTS ${ORT_DIR}/headers/onnxruntime_cxx_api.h)
+    set(ORT_AAR ${CMAKE_BINARY_DIR}/onnxruntime-android-${ORT_VERSION}.aar)
+    file(DOWNLOAD
+        https://repo1.maven.org/maven2/com/microsoft/onnxruntime/onnxruntime-android/${ORT_VERSION}/onnxruntime-android-${ORT_VERSION}.aar
+        ${ORT_AAR} STATUS ORT_DL_STATUS TLS_VERIFY ON)
+    list(GET ORT_DL_STATUS 0 ORT_DL_CODE)
+    if(NOT ORT_DL_CODE EQUAL 0)
+        message(FATAL_ERROR "Downloading ONNX Runtime AAR failed: ${ORT_DL_STATUS}")
+    endif()
+    file(ARCHIVE_EXTRACT INPUT ${ORT_AAR} DESTINATION ${ORT_DIR})
+endif()
+set(ORT_LIB ${ORT_DIR}/jni/${ANDROID_ABI}/libonnxruntime.so)
+
+# sevagh/demucs.onnx (MIT): STFT in C++, network in ONNX Runtime.
+set(DEMUCS_ONNX_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../../../../Core/third_party/demucs_onnx)
+add_library(demucs_onnx STATIC
+    ${DEMUCS_ONNX_DIR}/dsp.cpp
+    ${DEMUCS_ONNX_DIR}/model_apply.cpp
+    ${DEMUCS_ONNX_DIR}/model_inference.cpp)
+target_include_directories(demucs_onnx PUBLIC
+    ${ORT_DIR}/headers
+    ${demucs_cpp_SOURCE_DIR}/vendor/eigen)
+target_compile_options(demucs_onnx PRIVATE -O3 -ffp-contract=fast -w)
+target_compile_definitions(demucs_onnx PRIVATE NDEBUG)
+
 # ---------------------------------------------------------------- Oboe (prefab AAR)
 find_package(oboe REQUIRED CONFIG)
 
@@ -41,9 +71,10 @@ add_library(stemdj SHARED
     ${CORE_DIR}/Resampler.cpp
     ${CORE_DIR}/Separator.cpp
     ${CORE_DIR}/DemucsBackend.cpp
+    ${CORE_DIR}/OnnxBackend.cpp
     AudioPlayer.cpp
     jni_bridge.cpp)
 
 target_include_directories(stemdj PRIVATE ${CORE_DIR})
 target_compile_options(stemdj PRIVATE -Wall -Wextra -O2 -fopenmp)
-target_link_libraries(stemdj demucs oboe::oboe log android)
+target_link_libraries(stemdj demucs demucs_onnx ${ORT_LIB} oboe::oboe log android)

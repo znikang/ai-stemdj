@@ -45,33 +45,36 @@ class StemRepository(private val context: Context) {
         context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)
             ?.use { c -> if (c.moveToFirst() && !c.isNull(0)) c.getLong(0) else null }
 
-    fun stemDir(key: String) = File(stemsRoot, key)
+    /** Stems are cached per engine so both can be compared on the same song. */
+    fun stemDir(key: String, engine: Engine) = File(File(stemsRoot, key), engine.dirName)
 
-    fun stemFiles(key: String): List<File> = STEM_NAMES.map { File(stemDir(key), "$it.wav") }
+    fun stemFiles(key: String, engine: Engine): List<File> =
+        STEM_NAMES.map { File(stemDir(key, engine), "$it.wav") }
 
-    fun isSeparated(key: String) = stemFiles(key).all { it.isFile && it.length() > 44 }
+    fun isSeparated(key: String, engine: Engine) =
+        stemFiles(key, engine).all { it.isFile && it.length() > 44 }
 
-    /** Copies the model out of assets on first use. Blocking. */
-    fun ensureModel(): File {
+    /** Copies the engine's model out of assets on first use. Blocking. */
+    fun ensureModel(engine: Engine): File {
+        val asset = engine.modelAsset
         val dir = File(context.filesDir, "models").apply { mkdirs() }
-        val target = File(dir, MODEL_ASSET)
+        val target = File(dir, asset)
         val expected = try {
-            context.assets.openFd(MODEL_ASSET).use { it.length }
+            context.assets.openFd(asset).use { it.length }
         } catch (e: FileNotFoundException) {
-            throw IllegalStateException(
-                "找不到模型檔 $MODEL_ASSET，請放到 app/src/main/assets/ 後重新編譯"
-            )
+            throw IllegalStateException("找不到 ${engine.label} 的模型檔 $asset")
         }
         if (target.isFile && target.length() == expected) return target
-        val tmp = File(dir, "$MODEL_ASSET.tmp")
-        context.assets.open(MODEL_ASSET).use { input -> tmp.outputStream().use { input.copyTo(it, 1 shl 20) } }
+        val tmp = File(dir, "$asset.tmp")
+        context.assets.open(asset).use { input -> tmp.outputStream().use { input.copyTo(it, 1 shl 20) } }
         if (!tmp.renameTo(target)) throw IllegalStateException("無法寫入模型檔")
         return target
     }
 
     companion object {
+        fun statusKey(key: String, engine: Engine) = "$key/${engine.dirName}"
+
         val STEM_NAMES = listOf("drums", "bass", "other", "vocals")
-        const val MODEL_ASSET = "ggml-model-htdemucs-4s-f16.bin"
         private const val HASH_PREFIX_BYTES = 256L * 1024
     }
 }

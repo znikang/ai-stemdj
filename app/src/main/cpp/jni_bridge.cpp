@@ -14,6 +14,7 @@
 
 #include "AudioPlayer.h"
 #include "DemucsBackend.h"
+#include "OnnxBackend.h"
 #include "Separator.h"
 
 using namespace stemdj;
@@ -27,9 +28,17 @@ struct Native {
     AudioPlayer player;
     std::mutex controlMutex;  // serialises loadTrack/collectGarbage (SPSC consumer side)
     std::mutex sepMutex;      // one separation at a time
-    std::unique_ptr<DemucsBackend> backend;
+    // Engine 0: demucs.cpp (hand-written layers, Eigen)
+    // Engine 1: ONNX Runtime (demucs.onnx). Only one model is kept in memory.
+    std::unique_ptr<DemucsBackend> demucs;
+    std::unique_ptr<OnnxBackend> onnx;
     std::atomic<bool> cancel{false};
 };
+
+constexpr int kEngineDemucsCpp = 0;
+constexpr int kEngineOnnx = 1;
+
+int workerCores(int cores) { return cores > 3 ? cores - 2 : 1; }
 
 Native* N(jlong h) { return reinterpret_cast<Native*>(h); }
 
@@ -91,37 +100,68 @@ FN(void, stop)(JNIEnv*, jobject, jlong h) { N(h)->player.stop(); }
 
 // ------------------------------------------------------------------ separation
 
-FN(jboolean, loadModel)(JNIEnv* env, jobject, jlong h, jstring path) {
+// Loads the model for `engine`, freeing the other engine's model.
+// Returns null on success, else an error message.
+FN(jstring, loadModel)(JNIEnv* env, jobject, jlong h, jint engine, jstring path) {
     Native* n = N(h);
     std::lock_guard<std::mutex> g(n->sepMutex);
-    if (n->backend && n->backend->isLoaded()) return JNI_TRUE;
     const std::string p = str(env, path);
-    LOGI("loadModel: %s", p.c_str());
-    auto b = std::make_unique<DemucsBackend>();
-    if (!b->load(p)) {
-        LOGE("loadModel failed");
-        return JNI_FALSE;
+    const int cores = static_cast<int>(std::thread::hardware_concurrency());
+    std::string err;
+    try {
+        if (engine == kEngineOnnx) {
+            n->demucs.reset();
+            if (n->onnx && n->onnx->isLoaded()) return nullptr;
+            LOGI("loadModel[onnx]: %s", p.c_str());
+            auto b = std::make_unique<OnnxBackend>();
+            if (!b->load(p, workerCores(cores), &err)) {
+                LOGE("loadModel[onnx] failed: %s", err.c_str());
+                return env->NewStringUTF(("ONNX 模型載入失敗: " + err).c_str());
+            }
+            n->onnx = std::move(b);
+        } else {
+            n->onnx.reset();
+            if (n->demucs && n->demucs->isLoaded()) return nullptr;
+            LOGI("loadModel[demucs.cpp]: %s", p.c_str());
+            auto b = std::make_unique<DemucsBackend>();
+            if (!b->load(p)) {
+                LOGE("loadModel[demucs.cpp] failed");
+                return env->NewStringUTF("demucs.cpp 模型載入失敗");
+            }
+            n->demucs = std::move(b);
+        }
+    } catch (const std::bad_alloc&) {
+        return env->NewStringUTF("載入模型時記憶體不足");
     }
-    LOGI("loadModel ok, %d stems", b->numStems());
-    n->backend = std::move(b);
-    return JNI_TRUE;
+    LOGI("loadModel ok");
+    return nullptr;
 }
 
 // Blocking: call from a background thread. Returns null on success, else error text.
-FN(jstring, separate)(JNIEnv* env, jobject, jlong h, jstring inWav, jstring outDir, jobject listener) {
+FN(jstring, separate)(JNIEnv* env, jobject, jlong h, jint engine, jstring inWav, jstring outDir,
+                      jobject listener) {
     Native* n = N(h);
     std::lock_guard<std::mutex> g(n->sepMutex);
-    if (!n->backend || !n->backend->isLoaded()) return env->NewStringUTF("model not loaded");
     n->cancel = false;
-    // Run windows in parallel on all cores but two, so the audio thread and
-    // UI never starve while a song separates during a set.
     const int cores = static_cast<int>(std::thread::hardware_concurrency());
-    const long availMb = memAvailableMb();
     SeparateOptions opt;
-    opt.threads = pickThreads(cores, availMb);
-    // With a single window at a time, let Eigen use the spare cores instead.
-    n->backend->setIntraOpThreads(opt.threads > 1 ? 1 : (cores > 3 ? cores - 2 : 1));
-    LOGI("separate: start, %d cores, %ld MB available, %d worker threads", cores, availMb, opt.threads);
+    SeparatorBackend* backend = nullptr;
+    if (engine == kEngineOnnx) {
+        if (!n->onnx || !n->onnx->isLoaded()) return env->NewStringUTF("model not loaded");
+        backend = n->onnx.get();
+        opt.threads = 1;  // ORT already uses all worker cores inside each run
+        LOGI("separate[onnx]: start, %d cores", cores);
+    } else {
+        if (!n->demucs || !n->demucs->isLoaded()) return env->NewStringUTF("model not loaded");
+        backend = n->demucs.get();
+        // Parallel windows limited by cores and free memory (see pickThreads).
+        const long availMb = memAvailableMb();
+        opt.threads = pickThreads(cores, availMb);
+        // With a single window at a time, let Eigen use the spare cores instead.
+        n->demucs->setIntraOpThreads(opt.threads > 1 ? 1 : workerCores(cores));
+        LOGI("separate[demucs.cpp]: start, %d cores, %ld MB available, %d worker threads", cores,
+             availMb, opt.threads);
+    }
     const auto t0 = std::chrono::steady_clock::now();
 
     jmethodID onProgress = nullptr;
@@ -136,7 +176,7 @@ FN(jstring, separate)(JNIEnv* env, jobject, jlong h, jstring inWav, jstring outD
     };
 
     try {
-        std::string err = separateWavFile(*n->backend, str(env, inWav), str(env, outDir),
+        std::string err = separateWavFile(*backend, str(env, inWav), str(env, outDir),
                                           opt, progress, &n->cancel);
         const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         LOGI("separate: done in %.1f s (%s)", secs, err.empty() ? "ok" : err.c_str());

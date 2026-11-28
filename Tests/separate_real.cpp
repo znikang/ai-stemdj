@@ -1,14 +1,19 @@
 // End-to-end separation with the real htdemucs model (run in CI).
-// usage: separate_real <model.bin> <input.wav> <outdir> [threads]
+// usage: separate_real <model> <input.wav> <outdir> [threads] [maxChunk] [minChunk] [cpp|onnx]
 // Exit code 0 = stems written, finite, and summing back to roughly the input.
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <sys/resource.h>
+#include <memory>
 #include <string>
+#include <thread>
 
 #include "DemucsBackend.h"
+#ifdef STEMDJ_WITH_ONNX
+#include "OnnxBackend.h"
+#endif
 #include "Separator.h"
 #include "WavIO.h"
 
@@ -19,19 +24,39 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "usage: %s model.bin input.wav outdir\n", argv[0]);
         return 1;
     }
-    DemucsBackend backend;
-    if (!backend.load(argv[1])) {
-        std::fprintf(stderr, "model load failed\n");
+    const int threads = argc > 4 ? std::atoi(argv[4]) : 1;
+    const std::string engine = argc > 7 ? argv[7] : "cpp";
+    std::unique_ptr<SeparatorBackend> owned;
+    if (engine == "onnx") {
+#ifdef STEMDJ_WITH_ONNX
+        auto b = std::make_unique<OnnxBackend>();
+        std::string err;
+        const int intra = static_cast<int>(std::thread::hardware_concurrency());
+        if (!b->load(argv[1], intra, &err)) {
+            std::fprintf(stderr, "onnx model load failed: %s\n", err.c_str());
+            return 2;
+        }
+        owned = std::move(b);
+#else
+        std::fprintf(stderr, "built without ONNX\n");
         return 2;
+#endif
+    } else {
+        auto b = std::make_unique<DemucsBackend>();
+        if (!b->load(argv[1])) {
+            std::fprintf(stderr, "model load failed\n");
+            return 2;
+        }
+        b->setIntraOpThreads(threads > 1 ? 1 : 4);
+        owned = std::move(b);
     }
-    std::printf("model loaded: %d stems\n", backend.numStems());
+    SeparatorBackend& backend = *owned;
+    std::printf("engine %s, model loaded: %d stems\n", engine.c_str(), backend.numStems());
 
     // Short chunks so even a short clip exercises the chunk crossfade path.
-    const int threads = argc > 4 ? std::atoi(argv[4]) : 1;
     const double maxChunk = argc > 5 ? std::atof(argv[5]) : 12.0;
     const double minChunk = argc > 6 ? std::atof(argv[6]) : 6.0;
     SeparateOptions opt{maxChunk, 2.0, threads, minChunk};
-    backend.setIntraOpThreads(threads > 1 ? 1 : 4);
     std::printf("threads: %d\n", threads);
     int lastDecile = -1;
     const auto t0 = std::chrono::steady_clock::now();
@@ -53,8 +78,8 @@ int main(int argc, char** argv) {
     const int64_t n = in.frames();
     rusage ru{};
     getrusage(RUSAGE_SELF, &ru);
-    std::printf("separated %.1f s of audio in %.1f s (%.2fx realtime), threads=%d, peak RSS %.0f MB\n",
-                n / 44100.0, secs, (n / 44100.0) / secs, threads, ru.ru_maxrss / 1024.0);
+    std::printf("[%s] separated %.1f s of audio in %.1f s (%.2fx realtime), threads=%d, peak RSS %.0f MB\n",
+                engine.c_str(), n / 44100.0, secs, (n / 44100.0) / secs, threads, ru.ru_maxrss / 1024.0);
 
     double eIn = 0, eRes = 0;
     std::vector<AudioBuffer> stems(4);

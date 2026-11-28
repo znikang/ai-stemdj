@@ -59,9 +59,16 @@ android {
         }
     }
 
-    // Keep the 84 MB model uncompressed in the APK so it can be copied fast.
+    // Keep the models uncompressed in the APK so they can be copied fast.
     androidResources {
-        noCompress += "bin"
+        noCompress += listOf("bin", "onnx")
+    }
+
+    packaging {
+        jniLibs {
+            // CMake links the same libonnxruntime.so the Gradle dependency ships.
+            pickFirsts += "**/libonnxruntime.so"
+        }
     }
 
     compileOptions {
@@ -75,6 +82,8 @@ android {
 
 dependencies {
     implementation("com.google.oboe:oboe:1.9.3")
+    // Ships libonnxruntime.so (version must match ORT_VERSION in CMakeLists.txt).
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.20.0")
 
     implementation(platform("androidx.compose:compose-bom:2024.12.01"))
     implementation("androidx.compose.ui:ui")

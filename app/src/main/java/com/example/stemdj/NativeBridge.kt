@@ -19,9 +19,10 @@ object NativeBridge {
     external fun stop(handle: Long)
 
     // --- separation (blocking calls: use a background thread) ---
-    external fun loadModel(handle: Long, modelPath: String): Boolean
+    /** Loads the model for [engine] (an [Engine.id]). @return null on success, else an error. */
+    external fun loadModel(handle: Long, engine: Int, modelPath: String): String?
     /** @return null on success, otherwise an error message ("cancelled" if cancelled). */
-    external fun separate(handle: Long, inWav: String, outDir: String, listener: ProgressListener?): String?
+    external fun separate(handle: Long, engine: Int, inWav: String, outDir: String, listener: ProgressListener?): String?
     external fun cancelSeparation(handle: Long)
 
     // --- decks ---
