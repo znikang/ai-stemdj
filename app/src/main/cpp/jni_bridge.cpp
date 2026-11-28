@@ -33,9 +33,11 @@ struct Native {
 
 Native* N(jlong h) { return reinterpret_cast<Native*>(h); }
 
-// Peak extra memory one parallel separation window needs (demucs buffers +
-// window I/O). Measured in CI (memory-profile job); keep a safety margin.
-constexpr long kMbPerWorker = 1200;
+// Peak memory per parallel separation window. CI memory-profile (20 s windows):
+// 1 worker 2067 MB, 2 workers 3613 MB, 4 workers 5852 MB  ->  ~1.6 GB each.
+// Speed barely improves past 2 workers (memory-bandwidth bound), so cap at 2.
+constexpr long kMbPerWorker = 1700;
+constexpr int kMaxWorkers = 2;
 
 long memAvailableMb() {
     FILE* f = std::fopen("/proc/meminfo", "r");
@@ -52,7 +54,7 @@ long memAvailableMb() {
 // use at most half of what is currently available, so Android's low-memory
 // killer doesn't take the app down mid-separation.
 int pickThreads(int cores, long availMb) {
-    const int byCores = cores > 3 ? cores - 2 : 1;
+    const int byCores = std::min(cores > 3 ? cores - 2 : 1, kMaxWorkers);
     if (availMb <= 0) return 1;
     const long byMem = (availMb / 2) / kMbPerWorker;
     return static_cast<int>(std::clamp<long>(byMem, 1, byCores));
