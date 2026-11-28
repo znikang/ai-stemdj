@@ -7,6 +7,7 @@ import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
@@ -336,6 +337,36 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
         val v = !_state.value.decks[deck].solo[stem]
         NativeBridge.setStemSolo(h, deck, stem, v)
         updateDeck(deck) { it.copy(solo = it.solo.toMutableList().also { l -> l[stem] = v }) }
+    }
+
+    // ----------------------------------------------------------------- export
+
+    /** One-shot messages for a Toast (export results). */
+    val messages = MutableSharedFlow<String>(extraBufferCapacity = 4)
+    private val _exporting = MutableStateFlow(false)
+    val exporting: StateFlow<Boolean> = _exporting
+
+    /** `which` = stem indices to save as separate files; `mix` = save what is audible now as one file. */
+    fun export(deck: Int, which: List<Int>, mix: Boolean = false) {
+        val d = _state.value.decks[deck]
+        val key = d.key ?: return
+        val engine = d.engine ?: return
+        if (_exporting.value) return
+        _exporting.value = true
+        viewModelScope.launch(Dispatchers.IO) {
+            val app = getApplication<StemDJApp>()
+            val files = repo.stemFiles(key, engine)
+            val msg = try {
+                val where = if (mix) StemExporter.exportMix(app, files, d.title, d.muted, d.solo)
+                            else StemExporter.exportStems(app, files, d.title, which)
+                "已存到 $where"
+            } catch (e: Exception) {
+                "匯出失敗：${e.message ?: e.javaClass.simpleName}"
+            } finally {
+                _exporting.value = false
+            }
+            messages.tryEmit(msg)
+        }
     }
 
     fun setVolume(deck: Int, v: Float) {

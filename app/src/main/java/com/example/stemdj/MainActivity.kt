@@ -36,6 +36,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -156,6 +157,10 @@ fun DjScreen(vm: DjViewModel = viewModel()) {
         }
     }
 
+    LaunchedEffect(Unit) {
+        vm.messages.collect { android.widget.Toast.makeText(context, it, android.widget.Toast.LENGTH_LONG).show() }
+    }
+
     Scaffold { padding ->
         Column(
             Modifier.fillMaxSize().padding(padding).padding(12.dp).verticalScroll(rememberScrollState()),
@@ -259,6 +264,11 @@ private fun DeckCard(index: Int, d: DeckUi, current: Engine, vm: DjViewModel, on
                     maxLines = 1, overflow = TextOverflow.Ellipsis,
                     style = MaterialTheme.typography.bodyMedium,
                 )
+                if (d.status == DeckStatus.Ready) {
+                    var showExport by remember { mutableStateOf(false) }
+                    TextButton(onClick = { showExport = true }) { Text("匯出") }
+                    if (showExport) ExportDialog(index, d, vm) { showExport = false }
+                }
                 TextButton(onClick = onImport, enabled = d.status != DeckStatus.Separating) { Text("匯入") }
             }
 
@@ -316,6 +326,47 @@ private fun NpuInfo(info: String) {
             Text("複製診斷")
         }
     }
+}
+
+/** Tap a stem to save it on its own; or all four; or what is audible right now as one file. */
+@Composable
+private fun ExportDialog(index: Int, d: DeckUi, vm: DjViewModel, onDismiss: () -> Unit) {
+    val busy by vm.exporting.collectAsStateWithLifecycle()
+    val anySolo = d.solo.any { it }
+    val audible = (0..3).filter { if (anySolo) d.solo[it] else !d.muted[it] }
+    val mixLabel = when {
+        audible.isEmpty() -> "目前混音（全部靜音中）"
+        audible.size == 4 -> "目前混音（4 軌全開）"
+        else -> "目前混音：" + audible.joinToString("+") { STEM_LABELS[it] }
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("匯出 Deck ${if (index == 0) "A" else "B"}") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("存成 WAV 到「音樂/StemDJ」資料夾，點一軌就存一軌", style = MaterialTheme.typography.bodySmall)
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    for (s in 0..3) {
+                        Button(
+                            onClick = { vm.export(index, listOf(s)) }, enabled = !busy,
+                            modifier = Modifier.weight(1f).height(52.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = STEM_COLORS[s]),
+                        ) { Text(STEM_LABELS[s], maxLines = 1) }
+                    }
+                }
+                OutlinedButton(onClick = { vm.export(index, (0..3).toList()) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
+                    Text("全部 4 軌")
+                }
+                OutlinedButton(
+                    onClick = { vm.export(index, emptyList(), mix = true) },
+                    enabled = !busy && audible.isNotEmpty(), modifier = Modifier.fillMaxWidth(),
+                ) { Text(mixLabel) }
+                Text("例：把人聲關掉再按「目前混音」＝伴奏", style = MaterialTheme.typography.bodySmall)
+                if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("關閉") } },
+    )
 }
 
 @Composable
