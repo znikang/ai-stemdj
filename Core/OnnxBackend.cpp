@@ -181,6 +181,21 @@ std::vector<std::string> partFiles(const std::string& modelPath) {
 
 std::string ctxFile(const std::string& base, int part) { return base + "_p" + std::to_string(part) + ".onnx"; }
 
+std::string qnnOptionKey(const OnnxOptions& o) {
+    std::string k;
+    for (const auto& kv : o.qnnOptions) k += kv.first + "=" + kv.second + ";";
+    return k.empty() ? "(defaults)" : k;
+}
+
+// Compiled-graph cache prefix. Depends on the QNN options and the model: a
+// graph compiled with other settings must not be reused. Shared by the
+// per-part probe (which fills the cache) and normal loads (which use it).
+std::string ctxBaseFor(const OnnxOptions& o, const std::string& modelPath) {
+    if (o.cacheDir.empty() || !o.useContextCache) return "";
+    return o.cacheDir + "/htdemucs_qnn_" +
+           std::to_string(std::hash<std::string>{}(qnnOptionKey(o) + "|" + modelPath) % 1000000);
+}
+
 }  // namespace
 
 // Creates the session(s) for a single .onnx model or a split-model manifest.
@@ -310,75 +325,62 @@ bool OnnxBackend::load(const std::string& modelPath, const OnnxOptions& o, std::
 
     std::string err;
     if (o.useNpu) {
-        // Compiled-graph cache name depends on the options and the model:
-        // a graph compiled with other settings must not be reused.
-        std::string optKey;
-        for (const auto& kv : o.qnnOptions) optKey += kv.first + "=" + kv.second + ";";
-        const std::string ctxBase =
-            (o.cacheDir.empty() || !o.useContextCache)
-                ? ""
-                : o.cacheDir + "/htdemucs_qnn_" +
-                      std::to_string(std::hash<std::string>{}(optKey + "|" + modelPath) % 1000000);
-        im.log.step("qnn options: " + (optKey.empty() ? std::string("(defaults)") : optKey));
-        for (int attempt = 0; attempt < 2 && !im.loaded; ++attempt) {
-            const int nParts = std::max<int>(1, static_cast<int>(partFiles(modelPath).size()));
-            auto isNpuPart = [&](int i) {
-                return o.npuParts.empty() || std::find(o.npuParts.begin(), o.npuParts.end(), i) != o.npuParts.end();
-            };
-            bool useCtx = !ctxBase.empty();
-            for (int i = 0; i < nParts && useCtx; ++i) useCtx = !isNpuPart(i) || fileExists(ctxFile(ctxBase, i));
-            std::vector<int> fellBack;
-            try {
-                im.loaded = loadFilesImpl(im.model, im.log, modelPath, [&](int i, const std::string& file) {
-                    Ort::SessionOptions so = baseOptions();
-                    const bool onNpu = o.npuParts.empty() ||
-                        std::find(o.npuParts.begin(), o.npuParts.end(), i) != o.npuParts.end();
-                    if (!onNpu) {
-                        im.log.step("part " + std::to_string(i) + " -> CPU");
-                        return std::make_pair(std::move(so), file);
-                    }
-                    im.log.step("part " + std::to_string(i) + " -> NPU");
-                    // Let all NPU parts share one QNN backend/context instead of
-                    // each session holding its own: 7 parts fit one by one but
-                    // not side by side (QNN_COMMON_ERROR_MEM_ALLOC on the 5th).
-                    so.AddConfigEntry("ep.share_ep_contexts", "1");
-                    appendQnn(im.model.env, so, o, qnnProviderOptions(o), im.report);
-                    if (useCtx) return std::make_pair(std::move(so), ctxFile(ctxBase, i));  // NPU part, cached
-                    if (!ctxBase.empty()) {
-                        // Dump the compiled graph so the next load skips compilation.
-                        const std::string ctx = ctxFile(ctxBase, i);
-                        so.AddConfigEntry("ep.context_enable", "1");
-                        so.AddConfigEntry("ep.context_file_path", ctx.c_str());
-                    }
+        // Per part: load its cached compiled NPU graph if there is one, else
+        // compile it (and cache it). Compiling several large parts in one
+        // process exhausts memory inside QNN's graph preparation (abort), so
+        // the NPU test compiles each part in its own process first and normal
+        // loads only deserialize cached graphs.
+        const std::string ctxBase = ctxBaseFor(o, modelPath);
+        im.log.step("qnn options: " + qnnOptionKey(o));
+        auto isNpuPart = [&](int i) {
+            return o.npuParts.empty() || std::find(o.npuParts.begin(), o.npuParts.end(), i) != o.npuParts.end();
+        };
+        std::vector<int> fellBack;
+        int cached = 0, compiled = 0;
+        try {
+            im.loaded = loadFilesImpl(im.model, im.log, modelPath, [&](int i, const std::string& file) {
+                Ort::SessionOptions so = baseOptions();
+                if (!isNpuPart(i)) {
+                    im.log.step("part " + std::to_string(i) + " -> CPU");
                     return std::make_pair(std::move(so), file);
-                }, &err, [&](int, const std::string& file) {
-                    return std::make_pair(baseOptions(), file);
-                }, &fellBack);
-                int requested = 0;
-                const int total = std::max<int>(1, static_cast<int>(partFiles(modelPath).size()));
-                for (int i = 0; i < total; ++i) requested += isNpuPart(i) ? 1 : 0;
-                const int onNpu = requested - static_cast<int>(fellBack.size());
-                im.report += "NPU parts: " + std::to_string(onNpu) + "/" + std::to_string(total);
-                if (!fellBack.empty()) {
-                    im.report += " (fell back to CPU:";
-                    for (int p : fellBack) im.report += " " + std::to_string(p);
-                    im.report += ")";
                 }
-                im.report += "\n";
-                im.npu = im.loaded && onNpu > 0;
-                im.report += useCtx ? "NPU: loaded cached compiled model\n"
-                                    : "NPU: compiled model for this device\n";
-            } catch (const std::exception& e) {
-                im.log.step(std::string("QNN exception: ") + e.what());
-                im.report += std::string("NPU attempt failed: ") + e.what() + "\n";
-                im.loaded = false;
-                im.npu = false;
-                if (useCtx) {  // stale cache (e.g. after an update): delete, recompile
-                    for (int i = 0; i < nParts; ++i) std::remove(ctxFile(ctxBase, i).c_str());
-                } else {
-                    break;
+                appendQnn(im.model.env, so, o, qnnProviderOptions(o), im.report);
+                const std::string ctx = ctxBase.empty() ? "" : ctxFile(ctxBase, i);
+                if (!ctx.empty() && fileExists(ctx)) {
+                    im.log.step("part " + std::to_string(i) + " -> NPU (cached)");
+                    ++cached;
+                    return std::make_pair(std::move(so), ctx);
                 }
+                im.log.step("part " + std::to_string(i) + " -> NPU (compile)");
+                ++compiled;
+                if (!ctx.empty()) {
+                    so.AddConfigEntry("ep.context_enable", "1");
+                    so.AddConfigEntry("ep.context_file_path", ctx.c_str());
+                }
+                return std::make_pair(std::move(so), file);
+            }, &err, [&](int i, const std::string& file) {
+                if (!ctxBase.empty()) std::remove(ctxFile(ctxBase, i).c_str());  // maybe a stale cache
+                return std::make_pair(baseOptions(), file);
+            }, &fellBack);
+        } catch (const std::exception& e) {
+            im.log.step(std::string("QNN exception: ") + e.what());
+            im.report += std::string("NPU attempt failed: ") + e.what() + "\n";
+            im.loaded = false;
+        }
+        if (im.loaded) {
+            int requested = 0;
+            const int total = std::max<int>(1, static_cast<int>(partFiles(modelPath).size()));
+            for (int i = 0; i < total; ++i) requested += isNpuPart(i) ? 1 : 0;
+            const int onNpu = requested - static_cast<int>(fellBack.size());
+            im.report += "NPU parts: " + std::to_string(onNpu) + "/" + std::to_string(total) +
+                         " (cached " + std::to_string(cached) + ", compiled " + std::to_string(compiled) + ")";
+            if (!fellBack.empty()) {
+                im.report += " (fell back to CPU:";
+                for (int p : fellBack) im.report += " " + std::to_string(p);
+                im.report += ")";
             }
+            im.report += "\n";
+            im.npu = onNpu > 0;
         }
         if (!im.loaded) im.report += "NPU unavailable -> running on CPU\n";
     }
@@ -414,8 +416,17 @@ std::string OnnxBackend::probePart(const std::string& manifestPath, int part, co
         so.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
         so.DisableCpuMemArena();
         appendQnn(env, so, o, qnnProviderOptions(o), report);
+        // Cache the compiled graph where normal loads look for it.
+        const std::string base = ctxBaseFor(o, manifestPath);
+        const std::string ctx = base.empty() ? "" : ctxFile(base, part);
+        if (!ctx.empty()) {
+            std::remove(ctx.c_str());
+            so.AddConfigEntry("ep.context_enable", "1");
+            so.AddConfigEntry("ep.context_file_path", ctx.c_str());
+        }
         const auto t0 = std::chrono::steady_clock::now();
         Ort::Session sess(env, m.parts[part].c_str(), so);
+        if (!ctx.empty()) report += fileExists(ctx) ? "cached compiled graph\n" : "compiled graph NOT cached\n";
         const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         sink.step("part session ok");
         char buf[96];

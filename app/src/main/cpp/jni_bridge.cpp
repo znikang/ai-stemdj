@@ -290,7 +290,7 @@ FN(jstring, probeNpu)(JNIEnv* env, jobject, jlong h, jstring modelPath, jstring 
     OnnxOptions o;
     o.intraOpThreads = workerCores(cores);
     o.useNpu = true;
-    o.useContextCache = false;
+    o.useContextCache = true;  // hybrid run loads the graphs the part probes cached
     o.qnnOptions = parseOptions(str(env, config));
     int onlyPart = -1;
     applyStemdjKeys(o, &onlyPart);
@@ -298,6 +298,7 @@ FN(jstring, probeNpu)(JNIEnv* env, jobject, jlong h, jstring modelPath, jstring 
     o.cacheDir = n->cacheDir;
     if (!n->cacheDir.empty()) o.logFile = n->cacheDir + "/probe_log.txt";
     if (onlyPart >= 0) {
+        o.useContextCache = true;  // the per-part probe fills the compiled-graph cache
         std::string r = OnnxBackend::probePart(str(env, modelPath), onlyPart, o);
         LOGI("probePart: %s", r.substr(0, r.find('\n')).c_str());
         return env->NewStringUTF(r.c_str());

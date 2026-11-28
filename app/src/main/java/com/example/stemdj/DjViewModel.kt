@@ -145,9 +145,17 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
                     val saved = Settings.npuPartResults(app)?.split(":")
                     val okParts = mutableListOf<Int>()
                     if (!full && saved != null && saved.size == 2 && saved[0].toIntOrNull() == nParts) {
-                        okParts += saved[1].split(",").mapNotNull { it.toIntOrNull() }
-                        lines += "沿用上次逐塊結果：第 ${okParts.joinToString("、") { "${it + 1}" }} 塊可上 NPU"
+                        val known = saved[1].split(",").mapNotNull { it.toIntOrNull() }
+                        lines += "沿用上次逐塊結果：第 ${known.joinToString("、") { "${it + 1}" }} 塊可上 NPU"
                         publish()
+                        // Compile + cache each of those parts in its own process: the
+                        // hybrid run then only loads cached graphs (compiling several
+                        // in one process runs out of memory inside QNN).
+                        for (i in known) {
+                            val r = step("編譯並快取第 ${i + 1} 塊", "第 ${i + 1} 塊（編譯快取）",
+                                "$base;stemdj_only_part=$i", 10 * 60_000L)
+                            if (r.startsWith("RESULT npu=1")) okParts += i
+                        }
                     } else {
                         for (i in 0 until nParts) {
                             val r = step("逐塊測試：第 ${i + 1}/$nParts 塊", "第 ${i + 1} 塊",
