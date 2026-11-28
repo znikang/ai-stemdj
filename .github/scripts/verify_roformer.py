@@ -9,7 +9,9 @@ periodic Hann, not normalized).
 Also times each part on the CPU.
 """
 import argparse
+import gc
 import os
+import resource
 import sys
 import time
 
@@ -59,6 +61,15 @@ def istft(X, n_fft, hop, length):
     return out / np.where(wsum > 1e-11, wsum, 1.0)
 
 
+def rss_mb():
+    with open("/proc/self/statm") as f:
+        return int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE") / 1e6
+
+
+def peak_mb():
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--msst", required=True)
@@ -94,7 +105,9 @@ def main():
     t0 = time.time()
     with torch.no_grad():
         ref = model(torch.from_numpy(audio)[None]).numpy()[0]  # (stems, 2, L)
-    print(f"pytorch full model: {time.time() - t0:.2f} s")
+    print(f"pytorch full model: {time.time() - t0:.2f} s, peak RSS {peak_mb():.0f} MB")
+    del model
+    gc.collect()
 
     # --- ONNX chain
     S = [stft(audio[c].astype(np.float64), n_fft, hop) for c in range(2)]  # (F, T) each
@@ -104,6 +117,8 @@ def main():
     x = x.transpose(2, 0, 1, 3).reshape(1, T, Fq * 2 * 2).astype(np.float32)
 
     so = ort.SessionOptions()
+    so.enable_cpu_mem_arena = False   # as on the phone (low-memory mode)
+    so.enable_mem_pattern = False
     if args.threads:
         so.intra_op_num_threads = args.threads
     tensors = {"x": x}
@@ -117,8 +132,9 @@ def main():
         total += dt
         for o, v in zip(sess.get_outputs(), outs):
             tensors[o.name] = v
-        print(f"  {os.path.basename(p)}: {dt:.2f} s  ({os.path.getsize(p) / 1e6:.0f} MB)")
-    print(f"onnx parts total: {total:.2f} s for {L / 44100:.2f} s of audio")
+        print(f"  {os.path.basename(p)}: {dt:.2f} s  ({os.path.getsize(p) / 1e6:.0f} MB) rss {rss_mb():.0f} MB", flush=True)
+        del sess
+    print(f"onnx parts total: {total:.2f} s for {L / 44100:.2f} s of audio, peak RSS {peak_mb():.0f} MB")
 
     worst = 0.0
     for si, s in enumerate(stems):
