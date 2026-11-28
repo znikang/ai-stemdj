@@ -1,0 +1,43 @@
+name: Convert ONNX model
+
+# Exports htdemucs (4 stems) to ONNX with the STFT moved outside the graph
+# (sevagh/demucs.onnx approach) and publishes it as release "models".
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [".github/workflows/convert-model.yml", ".github/scripts/verify_onnx.py"]
+
+permissions:
+  contents: write
+
+jobs:
+  convert:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install PyTorch + demucs-for-onnx
+        run: |
+          git clone https://github.com/sevagh/demucs.onnx /tmp/donnx
+          git -C /tmp/donnx checkout 81fa192e6fcc88e35e887f6e6ccce91227f4e6f5
+          pip install torch==2.4.1 torchaudio==2.4.1 --index-url https://download.pytorch.org/whl/cpu
+          pip install "numpy<2" onnx==1.16.2 onnxruntime==1.20.0
+          pip install -e /tmp/donnx/demucs-for-onnx
+      - name: Export htdemucs to ONNX
+        run: |
+          python /tmp/donnx/scripts/convert-pth-to-onnx.py /tmp/models
+          ls -la /tmp/models
+          test -s /tmp/models/htdemucs.onnx
+      - name: Verify against PyTorch
+        run: python .github/scripts/verify_onnx.py /tmp/models/htdemucs.onnx
+      - name: Publish as release "models"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view models >/dev/null 2>&1 || \
+            gh release create models --title "Models" --notes "htdemucs.onnx exported from facebookresearch/demucs (MIT) via sevagh/demucs.onnx"
+          gh release upload models /tmp/models/htdemucs.onnx --clobber
