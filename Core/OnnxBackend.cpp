@@ -186,9 +186,13 @@ std::string ctxFile(const std::string& base, int part) { return base + "_p" + st
 // Creates the session(s) for a single .onnx model or a split-model manifest.
 // `options(i, file)` returns the session options and the file to load for
 // part i (it may substitute a cached compiled-context file).
+// Signature of the optional per-part fallback: options to retry part i on the CPU.
+using CpuFallbackFn = std::function<std::pair<Ort::SessionOptions, std::string>(int, const std::string&)>;
+
 template <typename OptionsFn>
 static bool loadFilesImpl(demucsonnx::demucs_model& model, LogSink& log, const std::string& modelPath,
-                          const OptionsFn& options, std::string* error) {
+                          const OptionsFn& options, std::string* error,
+                          const CpuFallbackFn& cpuFallback = nullptr, std::vector<int>* onCpu = nullptr) {
     model.sess.reset();
     model.parts.clear();
     model.input_names.clear();
@@ -215,7 +219,17 @@ static bool loadFilesImpl(demucsonnx::demucs_model& model, LogSink& log, const s
         log.step("part " + std::to_string(i) + "/" + std::to_string(m.parts.size()) +
                  ": creating session from " + opt.second);
         demucsonnx::model_part part;
-        part.sess = std::make_unique<Ort::Session>(model.env, opt.second.c_str(), opt.first);
+        try {
+            part.sess = std::make_unique<Ort::Session>(model.env, opt.second.c_str(), opt.first);
+        } catch (const Ort::Exception& e) {
+            if (!cpuFallback) throw;
+            // e.g. QNN_COMMON_ERROR_MEM_ALLOC once earlier parts filled the NPU:
+            // run just this part on the CPU instead of giving up on the NPU.
+            log.step("part " + std::to_string(i) + ": NPU failed (" + e.what() + "), using CPU");
+            auto cpu = cpuFallback(static_cast<int>(i), m.parts[i]);
+            part.sess = std::make_unique<Ort::Session>(model.env, cpu.second.c_str(), cpu.first);
+            if (onCpu) onCpu->push_back(static_cast<int>(i));
+        }
         for (size_t k = 0; k < part.sess->GetInputCount(); ++k)
             part.in.push_back(part.sess->GetInputNameAllocated(k, alloc).get());
         for (size_t k = 0; k < part.sess->GetOutputCount(); ++k)
@@ -313,6 +327,7 @@ bool OnnxBackend::load(const std::string& modelPath, const OnnxOptions& o, std::
             };
             bool useCtx = !ctxBase.empty();
             for (int i = 0; i < nParts && useCtx; ++i) useCtx = !isNpuPart(i) || fileExists(ctxFile(ctxBase, i));
+            std::vector<int> fellBack;
             try {
                 im.loaded = loadFilesImpl(im.model, im.log, modelPath, [&](int i, const std::string& file) {
                     Ort::SessionOptions so = baseOptions();
@@ -323,6 +338,10 @@ bool OnnxBackend::load(const std::string& modelPath, const OnnxOptions& o, std::
                         return std::make_pair(std::move(so), file);
                     }
                     im.log.step("part " + std::to_string(i) + " -> NPU");
+                    // Let all NPU parts share one QNN backend/context instead of
+                    // each session holding its own: 7 parts fit one by one but
+                    // not side by side (QNN_COMMON_ERROR_MEM_ALLOC on the 5th).
+                    so.AddConfigEntry("ep.share_ep_contexts", "1");
                     appendQnn(im.model.env, so, o, qnnProviderOptions(o), im.report);
                     if (useCtx) return std::make_pair(std::move(so), ctxFile(ctxBase, i));  // NPU part, cached
                     if (!ctxBase.empty()) {
@@ -332,10 +351,21 @@ bool OnnxBackend::load(const std::string& modelPath, const OnnxOptions& o, std::
                         so.AddConfigEntry("ep.context_file_path", ctx.c_str());
                     }
                     return std::make_pair(std::move(so), file);
-                }, &err);
-                const bool anyNpu = o.npuParts.empty() ||
-                    std::any_of(o.npuParts.begin(), o.npuParts.end(), [](int p) { return p >= 0; });
-                im.npu = im.loaded && anyNpu;
+                }, &err, [&](int, const std::string& file) {
+                    return std::make_pair(baseOptions(), file);
+                }, &fellBack);
+                int requested = 0;
+                const int total = std::max<int>(1, static_cast<int>(partFiles(modelPath).size()));
+                for (int i = 0; i < total; ++i) requested += isNpuPart(i) ? 1 : 0;
+                const int onNpu = requested - static_cast<int>(fellBack.size());
+                im.report += "NPU parts: " + std::to_string(onNpu) + "/" + std::to_string(total);
+                if (!fellBack.empty()) {
+                    im.report += " (fell back to CPU:";
+                    for (int p : fellBack) im.report += " " + std::to_string(p);
+                    im.report += ")";
+                }
+                im.report += "\n";
+                im.npu = im.loaded && onNpu > 0;
                 im.report += useCtx ? "NPU: loaded cached compiled model\n"
                                     : "NPU: compiled model for this device\n";
             } catch (const std::exception& e) {

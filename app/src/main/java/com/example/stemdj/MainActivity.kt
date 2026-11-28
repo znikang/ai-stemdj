@@ -215,13 +215,17 @@ private fun EngineSelector(state: DjUiState, vm: DjViewModel) {
                     view.keepScreenOn = t.running
                     onDispose { view.keepScreenOn = false }
                 }
+                val hasPartResults = Settings.npuPartResults(LocalContext.current) != null
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    OutlinedButton(onClick = vm::testNpu, enabled = !t.running) {
-                        Text(if (saved == null) "測試 NPU" else "重新測試 NPU")
+                    OutlinedButton(onClick = { vm.testNpu(full = false) }, enabled = !t.running) {
+                        Text(if (hasPartResults) "測試 NPU（快速）" else "測試 NPU")
                     }
-                    Spacer(Modifier.width(8.dp))
-                    if (t.running) LinearProgressIndicator(Modifier.weight(1f))
+                    if (hasPartResults) {
+                        Spacer(Modifier.width(8.dp))
+                        TextButton(onClick = { vm.testNpu(full = true) }, enabled = !t.running) { Text("完整重測") }
+                    }
                 }
+                if (t.running) LinearProgressIndicator(Modifier.fillMaxWidth())
                 if (t.progress.isNotEmpty()) Text(t.progress, style = MaterialTheme.typography.bodySmall)
                 for (line in t.lines) Text(line, style = MaterialTheme.typography.bodySmall)
                 if (t.running || t.details.isNotEmpty()) {

@@ -107,7 +107,7 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
      *     run of the same 10 s for comparison.
      * The hybrid plan is saved and used for NPU separation.
      */
-    fun testNpu() {
+    fun testNpu(full: Boolean = false) {
         if (_state.value.npuTest.running) return
         _state.update { it.copy(npuTest = NpuTest(running = true, progress = "準備模型…")) }
         viewModelScope.launch {
@@ -135,18 +135,40 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
                 val tiny = step("檢查 NPU 能不能用（迷你模型）", "迷你模型", NPU_TINY, 3 * 60_000L)
                 if (tiny.startsWith("RESULT npu=1")) {
                     val base = NPU_CONFIGS[0]
+                    // Per-part results are slow to get (minutes per part) and only
+                    // depend on the model + QNN, so reuse them unless asked not to.
+                    // Galaxy Z Fold 8 per-part results from build 32 (15 parts, QNN 2.52), so
+                    // the first quick test on that phone skips the 20-minute part scan.
+                    if (Settings.npuPartResults(app) == null && android.os.Build.MODEL == "SM-F9710" && nParts == 15) {
+                        Settings.setNpuPartResults(app, "15:4,5,6,7,8,9,10")
+                    }
+                    val saved = Settings.npuPartResults(app)?.split(":")
                     val okParts = mutableListOf<Int>()
-                    for (i in 0 until nParts) {
-                        val r = step("逐塊測試：第 ${i + 1}/$nParts 塊", "第 ${i + 1} 塊",
-                            "$base;stemdj_only_part=$i", 10 * 60_000L)
-                        if (r.startsWith("RESULT npu=1")) okParts += i
+                    if (!full && saved != null && saved.size == 2 && saved[0].toIntOrNull() == nParts) {
+                        okParts += saved[1].split(",").mapNotNull { it.toIntOrNull() }
+                        lines += "沿用上次逐塊結果：第 ${okParts.joinToString("、") { "${it + 1}" }} 塊可上 NPU"
+                        publish()
+                    } else {
+                        for (i in 0 until nParts) {
+                            val r = step("逐塊測試：第 ${i + 1}/$nParts 塊", "第 ${i + 1} 塊",
+                                "$base;stemdj_only_part=$i", 10 * 60_000L)
+                            if (r.startsWith("RESULT npu=1")) okParts += i
+                        }
+                        Settings.setNpuPartResults(app, "$nParts:${okParts.joinToString(",")}")
                     }
                     if (okParts.isNotEmpty()) {
                         val plan = "$base;stemdj_npu_parts=${okParts.joinToString(",")}"
-                        val hybrid = step("混合模式整體測試（${okParts.size}/$nParts 塊用 NPU）",
-                            "混合模式（${okParts.size}/$nParts 塊 NPU）", plan, 15 * 60_000L)
+                        val hybrid = step("混合模式整體測試（最多 ${okParts.size}/$nParts 塊用 NPU）",
+                            "混合模式", plan, 15 * 60_000L)
                         step("CPU 對照測試", "CPU 對照", "$base;stemdj_npu_parts=-1", 10 * 60_000L)
-                        if (hybrid.startsWith("RESULT npu=1")) chosen = plan
+                        if (hybrid.startsWith("RESULT npu=1")) {
+                            // Drop parts that didn't fit next to the others, so the
+                            // saved plan loads (and caches) cleanly next time.
+                            val fell = Regex("fell back to CPU:([ 0-9]+)").find(hybrid)?.groupValues?.get(1)
+                                ?.trim()?.split(" ")?.mapNotNull { it.toIntOrNull() }.orEmpty()
+                            val final = okParts - fell.toSet()
+                            if (final.isNotEmpty()) chosen = "$base;stemdj_npu_parts=${final.joinToString(",")}"
+                        }
                     }
                 }
             } catch (e: Exception) {
@@ -215,9 +237,10 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
             first.startsWith("RESULT npu=1 tiny") -> "✓ NPU 可以執行"
             first.startsWith("RESULT npu=1 part=") -> "✓ NPU 可以編譯（${num("load")} 秒）"
             first.startsWith("RESULT npu=1") -> {
+                val parts = Regex("NPU parts: ([0-9]+/[0-9]+)").find(report)?.groupValues?.get(1)
                 val infer = num("infer")
                 val speed = infer?.let { if (it > 0f) " ≈ %.1f 倍即時".format(10f / it) else "" } ?: ""
-                "✓ NPU：載入 ${num("load")} 秒，10 秒音訊花 $infer 秒$speed"
+                "✓ NPU" + (parts?.let { "（$it 塊）" } ?: "") + "：載入 ${num("load")} 秒，10 秒音訊花 $infer 秒$speed"
             }
             else -> first.take(80)
         }

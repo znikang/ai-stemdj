@@ -325,6 +325,7 @@ FN(jstring, probeNpu)(JNIEnv* env, jobject, jlong h, jstring modelPath, jstring 
             char buf[160];
             std::snprintf(buf, sizeof buf, "RESULT npu=%d load=%.1f infer=%.2f\n", b.npuActive() ? 1 : 0,
                           loadS, inferS);
+            // Surface "NPU parts: x/y" from the load report on the first lines.
             out = buf;
         }
         out += b.diagnostics();

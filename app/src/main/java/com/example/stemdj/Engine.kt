@@ -35,4 +35,9 @@ object Settings {
     fun npuConfig(c: Context): String? = prefs(c).getString("npuConfig", null)
 
     fun setNpuConfig(c: Context, cfg: String?) = prefs(c).edit().putString("npuConfig", cfg).apply()
+
+    /** Per-part probe results "<nParts>:<ok parts>", reused by the quick NPU test. */
+    fun npuPartResults(c: Context): String? = prefs(c).getString("npuPartResults", null)
+
+    fun setNpuPartResults(c: Context, v: String?) = prefs(c).edit().putString("npuPartResults", v).apply()
 }
