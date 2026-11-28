@@ -5,7 +5,7 @@
 #include <complex>
 #include <iostream>
 #include <string>
-#include <tensor.hpp>
+#include "tensor.hpp"
 #include <unsupported/Eigen/FFT>
 #include <vector>
 

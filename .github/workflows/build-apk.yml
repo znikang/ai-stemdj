@@ -74,9 +74,9 @@ jobs:
           git -C /tmp/demucs checkout "$DEMUCS_COMMIT"
           git -C /tmp/demucs submodule update --init vendor/eigen
           curl -L --fail --retry 3 -o /tmp/model.bin "$MODEL_URL"
-          curl -L --fail --retry 3 -o /tmp/ort.tgz \
-            https://github.com/microsoft/onnxruntime/releases/download/v$ORT_VERSION/onnxruntime-linux-x64-$ORT_VERSION.tgz
-          mkdir -p /tmp/ort && tar xzf /tmp/ort.tgz -C /tmp/ort --strip-components=1
+          gh release view "v$ORT_VERSION" -R microsoft/onnxruntime --json assets -q '.assets[].name' | grep -i linux-x64 || true
+          gh release download "v$ORT_VERSION" -R microsoft/onnxruntime -p "onnxruntime-linux-x64-1*.tgz" -O /tmp/ort.tgz
+          mkdir -p /tmp/ort && tar xzf /tmp/ort.tgz -C /tmp/ort --strip-components=1 && ls /tmp/ort /tmp/ort/lib
           gh release download models -p htdemucs.onnx -D /tmp --clobber
           sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
 
@@ -122,9 +122,9 @@ jobs:
           git -C /tmp/demucs checkout "$DEMUCS_COMMIT"
           git -C /tmp/demucs submodule update --init vendor/eigen
           curl -L --fail --retry 3 -o /tmp/model.bin "$MODEL_URL"
-          curl -L --fail --retry 3 -o /tmp/ort.tgz \
-            https://github.com/microsoft/onnxruntime/releases/download/v$ORT_VERSION/onnxruntime-linux-x64-$ORT_VERSION.tgz
-          mkdir -p /tmp/ort && tar xzf /tmp/ort.tgz -C /tmp/ort --strip-components=1
+          gh release view "v$ORT_VERSION" -R microsoft/onnxruntime --json assets -q '.assets[].name' | grep -i linux-x64 || true
+          gh release download "v$ORT_VERSION" -R microsoft/onnxruntime -p "onnxruntime-linux-x64-1*.tgz" -O /tmp/ort.tgz
+          mkdir -p /tmp/ort && tar xzf /tmp/ort.tgz -C /tmp/ort --strip-components=1 && ls /tmp/ort /tmp/ort/lib
           gh release download models -p htdemucs.onnx -D /tmp --clobber
           sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
       - name: Make 80 s test clip
