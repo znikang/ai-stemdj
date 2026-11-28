@@ -209,6 +209,12 @@ private fun EngineSelector(state: DjUiState, vm: DjViewModel) {
                 )
                 val t = state.npuTest
                 val saved = Settings.npuConfig(LocalContext.current)
+                // Keep the screen on during the (long) test so the phone doesn't sleep.
+                val view = androidx.compose.ui.platform.LocalView.current
+                androidx.compose.runtime.DisposableEffect(t.running) {
+                    view.keepScreenOn = t.running
+                    onDispose { view.keepScreenOn = false }
+                }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     OutlinedButton(onClick = vm::testNpu, enabled = !t.running) {
                         Text(if (saved == null) "測試 NPU" else "重新測試 NPU")
@@ -218,14 +224,12 @@ private fun EngineSelector(state: DjUiState, vm: DjViewModel) {
                 }
                 if (t.progress.isNotEmpty()) Text(t.progress, style = MaterialTheme.typography.bodySmall)
                 for (line in t.lines) Text(line, style = MaterialTheme.typography.bodySmall)
-                if (!t.running && t.details.isNotEmpty()) {
+                if (t.running || t.details.isNotEmpty()) {
+                    // Also while running: if the test hangs, this is how we find out where.
                     val clipboard = LocalClipboardManager.current
-                    TextButton(onClick = {
-                        val dev = "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}, Android ${android.os.Build.VERSION.RELEASE}"
-                        clipboard.setText(AnnotatedString(
-                            "版本：${StemDJApp.instance.versionLabel}\n裝置：$dev\n" + t.lines.joinToString("\n") + "\n\n" + t.details
-                        ))
-                    }) { Text("複製診斷") }
+                    TextButton(onClick = { clipboard.setText(AnnotatedString(vm.npuDiagnostics())) }) {
+                        Text("複製診斷")
+                    }
                 }
                 if (t.ok == null && saved != null) {
                     Text("已儲存可用的 NPU 設定。", style = MaterialTheme.typography.bodySmall)

@@ -120,17 +120,35 @@ object NpuProber {
                 return@withContext "RESULT error=bind failed"
             }
             val report = try {
-                withTimeoutOrNull(timeoutMs) { result.await() } ?: "RESULT error=timeout"
+                withTimeoutOrNull(timeoutMs) { result.await() }
+                    ?: ("RESULT error=timeout after ${timeoutMs / 60_000} min").also { killProbeProcess(context) }
             } finally {
                 runCatching { context.unbindService(conn) }
             }
-            if (report.startsWith("RESULT crash")) {
+            if (report.startsWith("RESULT crash") || report.startsWith("RESULT error=timeout")) {
                 delay(1500)  // let the system record the exit reason
                 report + "\n" + crashDetails(context, started)
             } else {
                 report
             }
         }
+
+    /** A hung probe (e.g. NPU compile that never finishes) is killed so the next one starts fresh. */
+    private fun killProbeProcess(context: Context) {
+        val am = context.getSystemService(android.app.ActivityManager::class.java)
+        am.runningAppProcesses?.filter { it.processName.endsWith(":npuprobe") }
+            ?.forEach { Process.killProcess(it.pid) }
+    }
+
+    /** Last lines of the running/last probe's log (files/qnn/probe_log.txt). */
+    fun probeLogTail(context: Context, lines: Int): List<String> {
+        val log = java.io.File(java.io.File(context.filesDir, "qnn"), "probe_log.txt")
+        return if (log.exists()) runCatching { log.readLines().takeLast(lines) }.getOrDefault(emptyList()) else emptyList()
+    }
+
+    /** The probe's current step, e.g. "part 3/8: creating session …". */
+    fun currentStep(context: Context): String? =
+        probeLogTail(context, 400).lastOrNull { it.startsWith("[stemdj]") }?.removePrefix("[stemdj] ")
 
     /** What we know about a crashed probe: its load log and the native crash record. */
     private fun crashDetails(context: Context, since: Long): String {

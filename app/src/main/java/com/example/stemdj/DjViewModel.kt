@@ -5,6 +5,7 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -117,20 +118,19 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 // 1) Is the NPU reachable at all? (tiny Conv+Add model, NPU only)
                 _state.update { it.copy(npuTest = it.npuTest.copy(progress = "檢查 NPU 能不能用（迷你模型）…")) }
-                val tiny = NpuProber.probe(app, NPU_TINY, timeoutMs = 3 * 60_000L)
+                val tiny = withLiveStatus("檢查 NPU 能不能用（迷你模型）") {
+                    NpuProber.probe(app, NPU_TINY, timeoutMs = 3 * 60_000L)
+                }
                 lines += "迷你模型：" + summarizeProbe(tiny)
                 details.append("=== 迷你模型\n").append(tiny).append("\n")
                 val tinyOk = tiny.startsWith("RESULT npu=1")
                 // 2) The real model with each configuration (only if the NPU works at all).
                 for ((i, cfg) in NPU_CONFIGS.withIndex()) {
                     if (!tinyOk) break
-                    _state.update {
-                        it.copy(npuTest = it.npuTest.copy(
-                            progress = "測試設定 ${i + 1}/${NPU_CONFIGS.size}（編譯模型可能要幾分鐘）",
-                            lines = lines.toList(),
-                        ))
+                    _state.update { it.copy(npuTest = it.npuTest.copy(lines = lines.toList())) }
+                    val report = withLiveStatus("測試設定 ${i + 1}/${NPU_CONFIGS.size}") {
+                        NpuProber.probe(app, cfg, timeoutMs = 15 * 60_000L)
                     }
-                    val report = NpuProber.probe(app, cfg)
                     lines += "設定 ${i + 1}：" + summarizeProbe(report)
                     details.append("=== 設定 ${i + 1}: $cfg\n").append(report).append("\n")
                     if (report.startsWith("RESULT npu=1")) {
@@ -151,6 +151,43 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
                 ))
             }
         }
+    }
+
+    /** Runs [block] while showing elapsed time and the probe's current step every 2 s. */
+    private suspend fun <T> withLiveStatus(title: String, block: suspend () -> T): T = coroutineScope {
+        val app = getApplication<StemDJApp>()
+        val start = android.os.SystemClock.elapsedRealtime()
+        val ticker = launch {
+            while (true) {
+                val secs = (android.os.SystemClock.elapsedRealtime() - start) / 1000
+                val step = withContext(Dispatchers.IO) { NpuProber.currentStep(app) }
+                _state.update {
+                    it.copy(npuTest = it.npuTest.copy(
+                        progress = "$title… 已 ${secs / 60} 分 ${secs % 60} 秒" + (step?.let { s -> "\n目前：$s" } ?: ""),
+                    ))
+                }
+                delay(2000)
+            }
+        }
+        try {
+            block()
+        } finally {
+            ticker.cancel()
+        }
+    }
+
+    /** Diagnostics text for "複製診斷", available while the test is still running. */
+    fun npuDiagnostics(): String {
+        val app = getApplication<StemDJApp>()
+        val t = _state.value.npuTest
+        val dev = "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}, Android ${android.os.Build.VERSION.RELEASE}"
+        val sb = StringBuilder("版本：${app.versionLabel}\n裝置：$dev\n")
+        if (t.running) sb.append("（測試進行中）\n").append(t.progress).append("\n")
+        sb.append(t.lines.joinToString("\n")).append("\n\n").append(t.details)
+        if (t.running) {
+            sb.append("\n--- probe log (last 40) ---\n").append(NpuProber.probeLogTail(app, 40).joinToString("\n"))
+        }
+        return sb.toString()
     }
 
     private fun summarizeProbe(report: String): String {
