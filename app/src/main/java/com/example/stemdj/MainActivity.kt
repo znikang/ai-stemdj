@@ -63,7 +63,13 @@ class MainActivity : ComponentActivity() {
         if (Build.VERSION.SDK_INT >= 33) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 0)
         }
-        val crashReport = CrashReporter.pendingReport(this)
+        val crashReport = CrashReporter.pendingReport(this)?.let { report ->
+            // Don't keep crashing: if the NPU was in use, fall back to the CPU engine.
+            if (report.contains("NPU") && Settings.engine(this) == Engine.NPU) {
+                Settings.setEngine(this, Engine.ONNX)
+                report + "\n（上次當機時正在用 NPU，已自動切回 ONNX (CPU)）"
+            } else report
+        }
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
                 DjScreen(vm)

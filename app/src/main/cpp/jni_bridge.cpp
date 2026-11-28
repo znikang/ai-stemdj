@@ -123,6 +123,7 @@ FN(jstring, loadModel)(JNIEnv* env, jobject, jlong h, jint engine, jstring path)
             o.intraOpThreads = workerCores(cores);
             o.useNpu = npu;
             o.cacheDir = n->cacheDir;
+            if (!n->cacheDir.empty()) o.logFile = n->cacheDir + "/ort_log.txt";
             auto b = std::make_unique<OnnxBackend>();
             const bool ok = b->load(p, o, &err);
             LOGI("onnx load report:\n%s", b->diagnostics().c_str());

@@ -33,10 +33,28 @@ bool fileExists(const std::string& path) {
     return static_cast<bool>(f);
 }
 
-// Collects ORT log lines that matter for diagnosing NPU use.
+// Collects ORT log lines that matter for diagnosing NPU use, and optionally
+// mirrors everything to a file (flushed per line: survives native crashes).
 struct LogSink {
     std::mutex m;
     std::string text;
+    FILE* file = nullptr;
+    long fileBytes = 0;
+
+    ~LogSink() {
+        if (file) std::fclose(file);
+    }
+    void toFile(const std::string& line) {  // caller holds m
+        if (!file || fileBytes > 2 * 1024 * 1024) return;
+        fileBytes += static_cast<long>(line.size()) + 1;
+        std::fputs(line.c_str(), file);
+        std::fputc('\n', file);
+        std::fflush(file);
+    }
+    void step(const std::string& line) {
+        std::lock_guard<std::mutex> g(m);
+        toFile("[stemdj] " + line);
+    }
 };
 
 void ORT_API_CALL ortLog(void* param, OrtLoggingLevel severity, const char* /*category*/,
@@ -47,9 +65,9 @@ void ORT_API_CALL ortLog(void* param, OrtLoggingLevel severity, const char* /*ca
                           msg.find("QNN") != std::string::npos ||
                           msg.find("partition") != std::string::npos ||
                           msg.find("nodes") != std::string::npos;
-    if (!relevant) return;
     std::lock_guard<std::mutex> g(sink->m);
-    if (sink->text.size() < 6000) sink->text += msg + "\n";
+    sink->toFile(msg);
+    if (relevant && sink->text.size() < 6000) sink->text += msg + "\n";
 }
 
 }  // namespace
@@ -94,6 +112,8 @@ bool OnnxBackend::load(const std::string& modelPath, int intraOpThreads, std::st
 bool OnnxBackend::load(const std::string& modelPath, const OnnxOptions& o, std::string* error) {
     impl_ = std::make_unique<Impl>();
     Impl& im = *impl_;
+    if (!o.logFile.empty()) im.log.file = std::fopen(o.logFile.c_str(), "w");
+    im.log.step("load start: " + modelPath + (o.useNpu ? " (npu)" : " (cpu)"));
     try {
         im.model.env = Ort::Env(o.useNpu ? ORT_LOGGING_LEVEL_INFO : ORT_LOGGING_LEVEL_WARNING,
                                 "stemdj", ortLog, &im.log);
@@ -137,11 +157,14 @@ bool OnnxBackend::load(const std::string& modelPath, const OnnxOptions& o, std::
                 std::vector<char> bytes;
                 if (!readFile(useCtx ? ctx : modelPath, bytes, &err)) throw std::runtime_error(err);
                 im.resetModelNames();
+                im.log.step(std::string("creating QNN session from ") + (useCtx ? "cached context" : "model"));
                 im.loaded = demucsonnx::load_model(bytes, im.model, so);
+                im.log.step(std::string("QNN session ") + (im.loaded ? "ok" : "failed"));
                 im.npu = im.loaded;
                 im.report += useCtx ? "NPU: loaded cached compiled model\n"
                                     : "NPU: compiled model for this device\n";
             } catch (const std::exception& e) {
+                im.log.step(std::string("QNN exception: ") + e.what());
                 im.report += std::string("NPU attempt failed: ") + e.what() + "\n";
                 im.loaded = false;
                 im.npu = false;
@@ -164,7 +187,9 @@ bool OnnxBackend::load(const std::string& modelPath, const OnnxOptions& o, std::
             }
             Ort::SessionOptions so = baseOptions();
             im.resetModelNames();
+            im.log.step("creating CPU session");
             im.loaded = demucsonnx::load_model(bytes, im.model, so);
+            im.log.step(std::string("CPU session ") + (im.loaded ? "ok" : "failed"));
             if (!im.loaded) err = "unexpected model outputs";
             im.report += "CPU: " + std::string(im.loaded ? "ok" : "failed") + "\n";
         } catch (const std::exception& e) {

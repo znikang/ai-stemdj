@@ -25,7 +25,11 @@ object CrashReporter {
         val prev = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { t, e ->
             runCatching {
-                File(ctx.filesDir, CRASH_FILE).writeText("Java crash (thread ${t.name}):\n${e.stackTraceToString()}")
+                // Write + fsync: the process is about to die.
+                File(ctx.filesDir, CRASH_FILE).outputStream().use { out ->
+                    out.write("Java crash (thread ${t.name}):\n${e.stackTraceToString()}".toByteArray())
+                    out.fd.sync()
+                }
             }
             prev?.uncaughtException(t, e)
         }
@@ -58,6 +62,12 @@ object CrashReporter {
                 sb.append("原因：${reasonName(info.reason)}\n")
                 info.description?.let { sb.append("說明：$it\n") }
                 sb.append("記憶體 (PSS)：${info.pss / 1024} MB\n")
+                if (info.reason == ApplicationExitInfo.REASON_CRASH_NATIVE && Build.VERSION.SDK_INT >= 31) {
+                    nativeCrashSummary(info)?.let { sb.append("\n原生當機紀錄：\n").append(it).append("\n") }
+                }
+                if (info.reason == ApplicationExitInfo.REASON_CRASH && !File(dir, CRASH_FILE).exists()) {
+                    sb.append("（沒有抓到 Java 堆疊）\n")
+                }
             }
         }
 
@@ -76,6 +86,12 @@ object CrashReporter {
         }
 
         if (sb.isEmpty()) return null
+        // Trail of the last ONNX/NPU model load (written line by line, survives crashes).
+        val ortLog = File(File(dir, "qnn"), "ort_log.txt")
+        if (ortLog.exists() && System.currentTimeMillis() - ortLog.lastModified() < 60 * 60 * 1000L) {
+            val tail = ortLog.readLines().takeLast(25)
+            sb.append("\nONNX/NPU 載入紀錄（最後 ${tail.size} 行）：\n").append(tail.joinToString("\n")).append("\n")
+        }
         sb.append("\n版本：${(ctx.applicationContext as? StemDJApp)?.versionLabel ?: "?"}\n")
         sb.append("裝置：${Build.MANUFACTURER} ${Build.MODEL}\n")
         sb.append("Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})，${Build.SUPPORTED_ABIS.firstOrNull()}\n")
@@ -83,6 +99,33 @@ object CrashReporter {
         val mem = ActivityManager.MemoryInfo().also { am.getMemoryInfo(it) }
         sb.append("RAM：${mem.totalMem / (1024 * 1024)} MB\n")
         return sb.toString()
+    }
+
+    /**
+     * The native tombstone is a protobuf; instead of a full parser, pull out the
+     * readable strings that matter: signal/abort text and backtrace libraries/symbols.
+     */
+    private fun nativeCrashSummary(info: ApplicationExitInfo): String? {
+        if (Build.VERSION.SDK_INT < 31) return null
+        val bytes = runCatching { info.traceInputStream?.use { it.readBytes() } }.getOrNull() ?: return null
+        val strings = mutableListOf<String>()
+        val cur = StringBuilder()
+        fun flush() {
+            if (cur.length >= 5) strings += cur.toString()
+            cur.setLength(0)
+        }
+        for (b in bytes) {
+            val c = b.toInt() and 0xff
+            if (c in 0x20..0x7e) cur.append(c.toChar()) else flush()
+        }
+        flush()
+        val interesting = Regex("SIG[A-Z]+|[Aa]bort|signal|fault|Cause|\\.so|terminat|exception|assert|qnn|Qnn|QNN|onnx|stemdj")
+        return strings.filter { interesting.containsMatchIn(it) }
+            .map { it.take(160) }
+            .distinct()
+            .take(45)
+            .joinToString("\n")
+            .ifEmpty { null }
     }
 
     private val ABNORMAL = if (Build.VERSION.SDK_INT >= 30) setOf(

@@ -21,6 +21,9 @@ struct OnnxOptions {
     bool useNpu = false;
     // Where the compiled NPU graph is cached (first compile can take minutes).
     std::string cacheDir;
+    // If set, every ORT/QNN log line (INFO+) and each load step is appended and
+    // flushed here, so the trail survives a native crash inside QNN.
+    std::string logFile;
 };
 
 class OnnxBackend : public SeparatorBackend {
