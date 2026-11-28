@@ -103,6 +103,7 @@ class SeparationService : Service() {
             val pct = (p * 100).toInt()
             if (pct != lastNotifiedPct) { // notifications are rate-limited by the system
                 lastNotifiedPct = pct
+                CrashReporter.breadcrumb(this, "${job.title}：$stage $pct%")
                 getSystemService(NotificationManager::class.java)
                     .notify(NOTIFICATION_ID, buildNotification("${job.title}：$stage $pct%", p))
             }
@@ -132,6 +133,7 @@ class SeparationService : Service() {
         } catch (e: Exception) {
             SeparationStatus.set(job.key, SepState.Failed(e.message ?: e.javaClass.simpleName))
         } finally {
+            CrashReporter.clearBreadcrumb(this)
             inputWav.delete()
             if (wakeLock.isHeld) wakeLock.release()
             if (pending.decrementAndGet() <= 0) {

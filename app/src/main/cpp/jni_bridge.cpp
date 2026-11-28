@@ -16,6 +16,9 @@
 
 using namespace stemdj;
 
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "StemDJ", __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "StemDJ", __VA_ARGS__)
+
 namespace {
 
 struct Native {
@@ -63,8 +66,14 @@ FN(jboolean, loadModel)(JNIEnv* env, jobject, jlong h, jstring path) {
     Native* n = N(h);
     std::lock_guard<std::mutex> g(n->sepMutex);
     if (n->backend && n->backend->isLoaded()) return JNI_TRUE;
+    const std::string p = str(env, path);
+    LOGI("loadModel: %s", p.c_str());
     auto b = std::make_unique<DemucsBackend>();
-    if (!b->load(str(env, path))) return JNI_FALSE;
+    if (!b->load(p)) {
+        LOGE("loadModel failed");
+        return JNI_FALSE;
+    }
+    LOGI("loadModel ok, %d stems", b->numStems());
     n->backend = std::move(b);
     return JNI_TRUE;
 }
@@ -79,12 +88,14 @@ FN(jstring, separate)(JNIEnv* env, jobject, jlong h, jstring inWav, jstring outD
     // song separates in the background during a set.
     const int cores = static_cast<int>(std::thread::hardware_concurrency());
     omp_set_num_threads(cores > 3 ? cores - 2 : 1);
+    LOGI("separate: start, %d cores, %d omp threads", cores, cores > 3 ? cores - 2 : 1);
 
     jmethodID onProgress = nullptr;
     if (listener) onProgress = env->GetMethodID(env->GetObjectClass(listener), "onProgress", "(F)V");
     float lastSent = -1.0f;
     auto progress = [&](float p) {
         if (!onProgress || (p - lastSent < 0.002f && p < 1.0f)) return;  // throttle
+        if (static_cast<int>(p * 20) != static_cast<int>(lastSent * 20)) LOGI("separate: %.0f%%", p * 100);
         lastSent = p;
         env->CallVoidMethod(listener, onProgress, p);
         if (env->ExceptionCheck()) env->ExceptionClear();
@@ -93,10 +104,13 @@ FN(jstring, separate)(JNIEnv* env, jobject, jlong h, jstring inWav, jstring outD
     try {
         std::string err = separateWavFile(*n->backend, str(env, inWav), str(env, outDir),
                                           SeparateOptions{}, progress, &n->cancel);
+        LOGI("separate: done (%s)", err.empty() ? "ok" : err.c_str());
         return jstr(env, err);
     } catch (const Cancelled&) {
+        LOGI("separate: cancelled");
         return env->NewStringUTF("cancelled");
     } catch (const std::bad_alloc&) {
+        LOGE("separate: out of memory");
         return env->NewStringUTF("out of memory");
     } catch (const std::exception& e) {
         return env->NewStringUTF(e.what());
@@ -124,7 +138,11 @@ FN(jstring, loadStems)(JNIEnv* env, jobject, jlong h, jint deck, jobjectArray pa
     } catch (const std::bad_alloc&) {
         return env->NewStringUTF("out of memory");
     }
-    if (!track) return env->NewStringUTF(err.empty() ? "load failed" : err.c_str());
+    if (!track) {
+        LOGE("loadStems failed: %s", err.c_str());
+        return env->NewStringUTF(err.empty() ? "load failed" : err.c_str());
+    }
+    LOGI("loadStems: deck %d, %lld frames @ %.0f Hz", deck, static_cast<long long>(track->length), track->sampleRate);
     std::lock_guard<std::mutex> g(n->controlMutex);
     n->player.engine()->deck(deck).loadTrack(std::move(track));
     return nullptr;

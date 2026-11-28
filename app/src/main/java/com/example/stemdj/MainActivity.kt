@@ -2,12 +2,14 @@ package com.example.stemdj
 
 import android.Manifest
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.viewModels
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -20,6 +22,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -34,27 +37,56 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import java.io.File
 import java.util.Locale
 
 class MainActivity : ComponentActivity() {
 
     private val native get() = (application as StemDJApp).native
+    private val vm: DjViewModel by viewModels()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (Build.VERSION.SDK_INT >= 33) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 0)
         }
+        val crashReport = CrashReporter.pendingReport(this)
         setContent {
-            MaterialTheme(colorScheme = darkColorScheme()) { DjScreen() }
+            MaterialTheme(colorScheme = darkColorScheme()) {
+                DjScreen(vm)
+                var report by remember { mutableStateOf(crashReport) }
+                report?.let { text -> CrashDialog(text) { report = null } }
+            }
         }
+        handleDebugImport(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleDebugImport(intent)
+    }
+
+    /**
+     * Debug builds only: `adb shell am start -n com.example.stemdj/.MainActivity --es debug_import song.mp3`
+     * imports files/song.mp3 into Deck A. Used by the automated emulator test.
+     */
+    private fun handleDebugImport(intent: Intent?) {
+        val name = intent?.getStringExtra("debug_import") ?: return
+        if (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE == 0) return
+        vm.importTrack(0, Uri.fromFile(File(filesDir, name)))
     }
 
     // MVP: audio runs while the app is visible. Background playback would need
@@ -72,6 +104,24 @@ class MainActivity : ComponentActivity() {
 
 private val STEM_LABELS = listOf("鼓", "貝斯", "其他", "人聲")
 private val STEM_COLORS = listOf(Color(0xFFE5484D), Color(0xFF3E63DD), Color(0xFF30A46C), Color(0xFFF5A524))
+
+@Composable
+private fun CrashDialog(text: String, onDismiss: () -> Unit) {
+    val clipboard = LocalClipboardManager.current
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("上次 app 意外結束") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                Text("請按「複製」，把內容貼給開發者：", style = MaterialTheme.typography.bodySmall)
+                Spacer(Modifier.height(8.dp))
+                Text(text, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+            }
+        },
+        confirmButton = { TextButton(onClick = { clipboard.setText(AnnotatedString(text)) }) { Text("複製") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("關閉") } },
+    )
+}
 
 @Composable
 fun DjScreen(vm: DjViewModel = viewModel()) {

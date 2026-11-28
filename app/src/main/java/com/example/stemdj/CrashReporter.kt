@@ -1,0 +1,107 @@
+package com.example.stemdj
+
+import android.app.ActivityManager
+import android.app.ApplicationExitInfo
+import android.content.Context
+import android.os.Build
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+/**
+ * Makes crashes visible to the user so they can be reported:
+ *  - Java/Kotlin crashes: stack trace written to files/last_crash.txt
+ *  - Native crashes / OOM kills (Android 11+): read from ApplicationExitInfo
+ *  - Breadcrumb of what the app was doing (e.g. "分軌 35%") when it died
+ * On the next launch, pendingReport() returns a text the UI shows with a copy button.
+ */
+object CrashReporter {
+    private const val CRASH_FILE = "last_crash.txt"
+    private const val STAGE_FILE = "last_stage.txt"
+    private const val SEEN_FILE = "crash_seen.txt"
+
+    fun install(ctx: Context) {
+        val prev = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { t, e ->
+            runCatching {
+                File(ctx.filesDir, CRASH_FILE).writeText("Java crash (thread ${t.name}):\n${e.stackTraceToString()}")
+            }
+            prev?.uncaughtException(t, e)
+        }
+    }
+
+    /** Records the current step; cleared when the step finishes normally. */
+    fun breadcrumb(ctx: Context, stage: String) {
+        runCatching { File(ctx.filesDir, STAGE_FILE).writeText(stage) }
+    }
+
+    fun clearBreadcrumb(ctx: Context) {
+        File(ctx.filesDir, STAGE_FILE).delete()
+    }
+
+    /** Report about the previous run if it ended abnormally and hasn't been shown yet. */
+    fun pendingReport(ctx: Context): String? {
+        val dir = ctx.filesDir
+        val seenFile = File(dir, SEEN_FILE)
+        val seen = runCatching { seenFile.readText().trim().toLong() }.getOrDefault(0L)
+        val sb = StringBuilder()
+
+        if (Build.VERSION.SDK_INT >= 30) {
+            val am = ctx.getSystemService(ActivityManager::class.java)
+            val info = am.getHistoricalProcessExitReasons(ctx.packageName, 0, 5)
+                .firstOrNull { it.timestamp > seen && it.reason in ABNORMAL }
+            if (info != null) {
+                seenFile.writeText(info.timestamp.toString())
+                val time = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date(info.timestamp))
+                sb.append("時間：$time\n")
+                sb.append("原因：${reasonName(info.reason)}\n")
+                info.description?.let { sb.append("說明：$it\n") }
+                sb.append("記憶體 (PSS)：${info.pss / 1024} MB\n")
+            }
+        }
+
+        val crash = File(dir, CRASH_FILE)
+        if (crash.exists()) {
+            sb.append("\n").append(crash.readLines().take(40).joinToString("\n")).append("\n")
+            crash.delete()
+        }
+
+        val stage = File(dir, STAGE_FILE)
+        if (stage.exists()) {
+            // A job never finished: either it crashed, or the system killed it.
+            if (sb.isEmpty()) sb.append("上次的工作沒有正常結束（可能被系統終止）\n")
+            sb.append("\n當時正在：${stage.readText()}\n")
+            stage.delete()
+        }
+
+        if (sb.isEmpty()) return null
+        sb.append("\n裝置：${Build.MANUFACTURER} ${Build.MODEL}\n")
+        sb.append("Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})，${Build.SUPPORTED_ABIS.firstOrNull()}\n")
+        val am = ctx.getSystemService(ActivityManager::class.java)
+        val mem = ActivityManager.MemoryInfo().also { am.getMemoryInfo(it) }
+        sb.append("RAM：${mem.totalMem / (1024 * 1024)} MB\n")
+        return sb.toString()
+    }
+
+    private val ABNORMAL = if (Build.VERSION.SDK_INT >= 30) setOf(
+        ApplicationExitInfo.REASON_CRASH,
+        ApplicationExitInfo.REASON_CRASH_NATIVE,
+        ApplicationExitInfo.REASON_ANR,
+        ApplicationExitInfo.REASON_LOW_MEMORY,
+        ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE,
+        ApplicationExitInfo.REASON_SIGNALED,
+        ApplicationExitInfo.REASON_INITIALIZATION_FAILURE,
+    ) else emptySet()
+
+    private fun reasonName(r: Int): String = when (r) {
+        ApplicationExitInfo.REASON_CRASH -> "Java/Kotlin 例外 (CRASH)"
+        ApplicationExitInfo.REASON_CRASH_NATIVE -> "原生程式當掉 (CRASH_NATIVE)"
+        ApplicationExitInfo.REASON_ANR -> "沒有回應 (ANR)"
+        ApplicationExitInfo.REASON_LOW_MEMORY -> "記憶體不足被系統終止 (LOW_MEMORY)"
+        ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE -> "資源使用過量 (EXCESSIVE_RESOURCE_USAGE)"
+        ApplicationExitInfo.REASON_SIGNALED -> "被訊號終止 (SIGNALED)"
+        ApplicationExitInfo.REASON_INITIALIZATION_FAILURE -> "初始化失敗"
+        else -> "代碼 $r"
+    }
+}

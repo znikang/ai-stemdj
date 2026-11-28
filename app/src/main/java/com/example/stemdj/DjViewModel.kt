@@ -101,7 +101,13 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
         updateDeck(deck) { it.copy(status = DeckStatus.Loading, stage = "載入 stems") }
         viewModelScope.launch(Dispatchers.IO) {
             val paths = repo.stemFiles(key).map { it.path }.toTypedArray()
-            val err = NativeBridge.loadStems(h, deck, paths)
+            val app = getApplication<StemDJApp>()
+            CrashReporter.breadcrumb(app, "載入 stems 到 Deck ${'A' + deck}")
+            val err = try {
+                NativeBridge.loadStems(h, deck, paths)
+            } finally {
+                CrashReporter.clearBreadcrumb(app)
+            }
             if (_state.value.decks[deck].key != key) return@launch // user picked another song meanwhile
             if (err == null) {
                 for (s in 0..3) {

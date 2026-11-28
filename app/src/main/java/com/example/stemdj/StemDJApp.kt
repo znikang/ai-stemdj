@@ -11,6 +11,7 @@ class StemDJApp : Application() {
     override fun onCreate() {
         super.onCreate()
         instance = this
+        CrashReporter.install(this)
         repo = StemRepository(this)
     }
 
