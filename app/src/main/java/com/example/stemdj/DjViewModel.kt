@@ -99,9 +99,13 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * Tries each NPU configuration in the isolated :npuprobe process (a crash
-     * there doesn't take the app down) and saves the first one that runs on
-     * the NPU. Stops at the first success.
+     * NPU test, every step in the isolated :npuprobe process (a crash there
+     * doesn't take the app down):
+     *  1. tiny model: is the NPU reachable at all?
+     *  2. each part of the split model on its own: which parts can the NPU compile?
+     *  3. hybrid run (those parts on the NPU, the rest on the CPU) + a CPU-only
+     *     run of the same 10 s for comparison.
+     * The hybrid plan is saved and used for NPU separation.
      */
     fun testNpu() {
         if (_state.value.npuTest.running) return
@@ -111,31 +115,38 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
             val lines = mutableListOf<String>()
             val details = StringBuilder()
             var chosen: String? = null
+            fun publish() = _state.update {
+                it.copy(npuTest = it.npuTest.copy(lines = lines.toList(), details = details.toString()))
+            }
+            suspend fun step(title: String, label: String, cfg: String, timeoutMs: Long): String {
+                val r = withLiveStatus(title) { NpuProber.probe(app, cfg, timeoutMs) }
+                lines += "$label：" + summarizeProbe(r)
+                details.append("=== $label: $cfg\n").append(r).append("\n")
+                publish()
+                return r
+            }
             try {
-                withContext(Dispatchers.IO) {  // copy once, before probing
-                    repo.ensureModel(Engine.NPU)
+                val manifest = withContext(Dispatchers.IO) {
                     repo.ensureAsset(NPU_TINY_ASSET)
+                    repo.ensureModel(Engine.NPU)
                 }
-                // 1) Is the NPU reachable at all? (tiny Conv+Add model, NPU only)
-                _state.update { it.copy(npuTest = it.npuTest.copy(progress = "檢查 NPU 能不能用（迷你模型）…")) }
-                val tiny = withLiveStatus("檢查 NPU 能不能用（迷你模型）") {
-                    NpuProber.probe(app, NPU_TINY, timeoutMs = 3 * 60_000L)
-                }
-                lines += "迷你模型：" + summarizeProbe(tiny)
-                details.append("=== 迷你模型\n").append(tiny).append("\n")
-                val tinyOk = tiny.startsWith("RESULT npu=1")
-                // 2) The real model with each configuration (only if the NPU works at all).
-                for ((i, cfg) in NPU_CONFIGS.withIndex()) {
-                    if (!tinyOk) break
-                    _state.update { it.copy(npuTest = it.npuTest.copy(lines = lines.toList())) }
-                    val report = withLiveStatus("測試設定 ${i + 1}/${NPU_CONFIGS.size}") {
-                        NpuProber.probe(app, cfg, timeoutMs = 15 * 60_000L)
+                val nParts = withContext(Dispatchers.IO) { manifest.readLines().count { it.startsWith("part ") } }
+
+                val tiny = step("檢查 NPU 能不能用（迷你模型）", "迷你模型", NPU_TINY, 3 * 60_000L)
+                if (tiny.startsWith("RESULT npu=1")) {
+                    val base = NPU_CONFIGS[0]
+                    val okParts = mutableListOf<Int>()
+                    for (i in 0 until nParts) {
+                        val r = step("逐塊測試：第 ${i + 1}/$nParts 塊", "第 ${i + 1} 塊",
+                            "$base;stemdj_only_part=$i", 10 * 60_000L)
+                        if (r.startsWith("RESULT npu=1")) okParts += i
                     }
-                    lines += "設定 ${i + 1}：" + summarizeProbe(report)
-                    details.append("=== 設定 ${i + 1}: $cfg\n").append(report).append("\n")
-                    if (report.startsWith("RESULT npu=1")) {
-                        chosen = cfg
-                        break
+                    if (okParts.isNotEmpty()) {
+                        val plan = "$base;stemdj_npu_parts=${okParts.joinToString(",")}"
+                        val hybrid = step("混合模式整體測試（${okParts.size}/$nParts 塊用 NPU）",
+                            "混合模式（${okParts.size}/$nParts 塊 NPU）", plan, 15 * 60_000L)
+                        step("CPU 對照測試", "CPU 對照", "$base;stemdj_npu_parts=-1", 10 * 60_000L)
+                        if (hybrid.startsWith("RESULT npu=1")) chosen = plan
                     }
                 }
             } catch (e: Exception) {
@@ -146,7 +157,7 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
             _state.update {
                 it.copy(npuTest = NpuTest(
                     running = false,
-                    progress = if (chosen != null) "✓ 找到可用的 NPU 設定，已儲存" else "✗ 沒有可用的 NPU 設定",
+                    progress = if (chosen != null) "✓ 已儲存 NPU 混合模式設定" else "✗ 沒有可用的 NPU 設定",
                     lines = lines.toList(), details = details.toString(), ok = chosen != null,
                 ))
             }
@@ -196,12 +207,17 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
         return when {
             first.startsWith("RESULT crash") -> "當機（NPU 底層中止）"
             first.startsWith("RESULT error") -> "失敗：" + first.removePrefix("RESULT error=").take(80)
-            first.startsWith("RESULT npu=0") -> "NPU 沒啟用（改用 CPU）"
+            first.startsWith("RESULT npu=0") -> {
+                val infer = num("infer")
+                "CPU 執行：10 秒音訊花 $infer 秒" +
+                    (infer?.let { if (it > 0f) "（≈ %.1f 倍即時）".format(10f / it) else "" } ?: "")
+            }
             first.startsWith("RESULT npu=1 tiny") -> "✓ NPU 可以執行"
+            first.startsWith("RESULT npu=1 part=") -> "✓ NPU 可以編譯（${num("load")} 秒）"
             first.startsWith("RESULT npu=1") -> {
                 val infer = num("infer")
                 val speed = infer?.let { if (it > 0f) " ≈ %.1f 倍即時".format(10f / it) else "" } ?: ""
-                "✓ NPU 可用：編譯 ${num("load")} 秒，10 秒音訊花 $infer 秒$speed"
+                "✓ NPU：載入 ${num("load")} 秒，10 秒音訊花 $infer 秒$speed"
             }
             else -> first.take(80)
         }

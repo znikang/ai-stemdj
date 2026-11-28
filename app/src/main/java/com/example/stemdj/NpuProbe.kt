@@ -154,6 +154,7 @@ object NpuProber {
     private fun crashDetails(context: Context, since: Long): String {
         val sb = StringBuilder()
         val log = java.io.File(java.io.File(context.filesDir, "qnn"), "probe_log.txt")
+        currentStep(context)?.let { sb.append("最後步驟：").append(it).append("\n") }
         if (log.exists()) {
             sb.append("--- probe log (last 30) ---\n").append(log.readLines().takeLast(30).joinToString("\n")).append("\n")
         }

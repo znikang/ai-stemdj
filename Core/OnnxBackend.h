@@ -28,6 +28,9 @@ struct OnnxOptions {
     std::string qnnPluginPath;
     // QNN provider options (key, value); empty = built-in defaults.
     std::vector<std::pair<std::string, std::string>> qnnOptions;
+    // Split models: which parts go to the NPU (empty = all). Other parts run
+    // on the CPU. Parts that make QNN abort are left out by the probe.
+    std::vector<int> npuParts;
     // Cache the compiled NPU graph in cacheDir (off for probing).
     bool useContextCache = true;
     // If set, every ORT/QNN log line (INFO+) and each load step is appended and
@@ -52,6 +55,9 @@ public:
     // NPU reachability check with a tiny model (no CPU fallback allowed).
     // First line: "RESULT npu=1 ..." or "RESULT error=...".
     static std::string probeTiny(const std::string& modelPath, const OnnxOptions& options);
+    // Compiles only part `part` of a split model for the NPU (no inference).
+    // First line: "RESULT npu=1 part=<i> load=<s>" or "RESULT error=...".
+    static std::string probePart(const std::string& manifestPath, int part, const OnnxOptions& options);
 
     int numStems() const override;
     void process(const float* left, const float* right, int64_t n, float* out,

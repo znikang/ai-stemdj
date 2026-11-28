@@ -1,6 +1,7 @@
 #include "OnnxBackend.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <fstream>
 #include <sstream>
@@ -307,13 +308,23 @@ bool OnnxBackend::load(const std::string& modelPath, const OnnxOptions& o, std::
         im.log.step("qnn options: " + (optKey.empty() ? std::string("(defaults)") : optKey));
         for (int attempt = 0; attempt < 2 && !im.loaded; ++attempt) {
             const int nParts = std::max<int>(1, static_cast<int>(partFiles(modelPath).size()));
+            auto isNpuPart = [&](int i) {
+                return o.npuParts.empty() || std::find(o.npuParts.begin(), o.npuParts.end(), i) != o.npuParts.end();
+            };
             bool useCtx = !ctxBase.empty();
-            for (int i = 0; i < nParts && useCtx; ++i) useCtx = fileExists(ctxFile(ctxBase, i));
+            for (int i = 0; i < nParts && useCtx; ++i) useCtx = !isNpuPart(i) || fileExists(ctxFile(ctxBase, i));
             try {
                 im.loaded = loadFilesImpl(im.model, im.log, modelPath, [&](int i, const std::string& file) {
                     Ort::SessionOptions so = baseOptions();
+                    const bool onNpu = o.npuParts.empty() ||
+                        std::find(o.npuParts.begin(), o.npuParts.end(), i) != o.npuParts.end();
+                    if (!onNpu) {
+                        im.log.step("part " + std::to_string(i) + " -> CPU");
+                        return std::make_pair(std::move(so), file);
+                    }
+                    im.log.step("part " + std::to_string(i) + " -> NPU");
                     appendQnn(im.model.env, so, o, qnnProviderOptions(o), im.report);
-                    if (useCtx) return std::make_pair(std::move(so), ctxFile(ctxBase, i));
+                    if (useCtx) return std::make_pair(std::move(so), ctxFile(ctxBase, i));  // NPU part, cached
                     if (!ctxBase.empty()) {
                         // Dump the compiled graph so the next load skips compilation.
                         const std::string ctx = ctxFile(ctxBase, i);
@@ -322,7 +333,9 @@ bool OnnxBackend::load(const std::string& modelPath, const OnnxOptions& o, std::
                     }
                     return std::make_pair(std::move(so), file);
                 }, &err);
-                im.npu = im.loaded;
+                const bool anyNpu = o.npuParts.empty() ||
+                    std::any_of(o.npuParts.begin(), o.npuParts.end(), [](int p) { return p >= 0; });
+                im.npu = im.loaded && anyNpu;
                 im.report += useCtx ? "NPU: loaded cached compiled model\n"
                                     : "NPU: compiled model for this device\n";
             } catch (const std::exception& e) {
@@ -353,6 +366,37 @@ bool OnnxBackend::load(const std::string& modelPath, const OnnxOptions& o, std::
     }
     if (!im.loaded && error) *error = err;
     return im.loaded;
+}
+
+std::string OnnxBackend::probePart(const std::string& manifestPath, int part, const OnnxOptions& o) {
+    LogSink sink;
+    if (!o.logFile.empty()) sink.file = std::fopen(o.logFile.c_str(), "w");
+    std::string report;
+    try {
+        Manifest m;
+        std::string err;
+        if (!readManifest(manifestPath, m, &err)) throw std::runtime_error(err);
+        if (part < 0 || part >= static_cast<int>(m.parts.size())) throw std::runtime_error("no such part");
+        sink.step("part probe " + std::to_string(part) + "/" + std::to_string(m.parts.size()) + ": " + m.parts[part]);
+        Ort::Env env(ORT_LOGGING_LEVEL_INFO, "stemdj-part", ortLog, &sink);
+        Ort::SessionOptions so;
+        so.SetIntraOpNumThreads(std::max(1, o.intraOpThreads));
+        so.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+        so.DisableCpuMemArena();
+        appendQnn(env, so, o, qnnProviderOptions(o), report);
+        const auto t0 = std::chrono::steady_clock::now();
+        Ort::Session sess(env, m.parts[part].c_str(), so);
+        const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        sink.step("part session ok");
+        char buf[96];
+        std::snprintf(buf, sizeof buf, "RESULT npu=1 part=%d load=%.1f\n", part, secs);
+        report = buf + report;
+    } catch (const std::exception& e) {
+        sink.step(std::string("part exception: ") + e.what());
+        report = std::string("RESULT error=") + e.what() + "\n" + report;
+    }
+    std::lock_guard<std::mutex> g(sink.m);
+    return report + "--- onnxruntime ---\n" + sink.text;
 }
 
 std::string OnnxBackend::probeTiny(const std::string& modelPath, const OnnxOptions& o) {

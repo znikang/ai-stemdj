@@ -47,6 +47,31 @@ constexpr int kEngineNpu = 2;  // ONNX Runtime + QNN (Hexagon NPU), CPU fallback
 
 int workerCores(int cores) { return cores > 3 ? cores - 2 : 1; }
 
+// Splits StemDJ's own keys out of an NPU config before the rest goes to QNN:
+//   stemdj_npu_parts=0,3,4  -> parts that run on the NPU (others on the CPU)
+//   stemdj_only_part=2      -> probe: compile just this part
+void applyStemdjKeys(OnnxOptions& o, int* onlyPart) {
+    std::vector<std::pair<std::string, std::string>> rest;
+    for (auto& kv : o.qnnOptions) {
+        if (kv.first == "stemdj_npu_parts") {
+            std::string v = kv.second;
+            size_t pos = 0;
+            while (pos < v.size()) {
+                size_t end = v.find(',', pos);
+                if (end == std::string::npos) end = v.size();
+                if (end > pos) o.npuParts.push_back(std::atoi(v.substr(pos, end - pos).c_str()));
+                pos = end + 1;
+            }
+            if (o.npuParts.empty()) o.npuParts.push_back(-1);  // explicit "none"
+        } else if (kv.first == "stemdj_only_part") {
+            if (onlyPart) *onlyPart = std::atoi(kv.second.c_str());
+        } else {
+            rest.push_back(kv);
+        }
+    }
+    o.qnnOptions = rest;
+}
+
 // "k=v;k=v" -> pairs (QNN provider options chosen by the NPU probe).
 std::vector<std::pair<std::string, std::string>> parseOptions(const std::string& s) {
     std::vector<std::pair<std::string, std::string>> out;
@@ -142,6 +167,7 @@ FN(jstring, loadModel)(JNIEnv* env, jobject, jlong h, jint engine, jstring path,
             o.intraOpThreads = workerCores(cores);
             o.useNpu = npu;
             o.qnnOptions = parseOptions(cfg);
+            applyStemdjKeys(o, nullptr);
             o.qnnPluginPath = n->qnnPluginPath;
             o.cacheDir = n->cacheDir;
             if (!n->cacheDir.empty()) o.logFile = n->cacheDir + "/ort_log.txt";
@@ -266,9 +292,16 @@ FN(jstring, probeNpu)(JNIEnv* env, jobject, jlong h, jstring modelPath, jstring 
     o.useNpu = true;
     o.useContextCache = false;
     o.qnnOptions = parseOptions(str(env, config));
+    int onlyPart = -1;
+    applyStemdjKeys(o, &onlyPart);
     o.qnnPluginPath = n->qnnPluginPath;
     o.cacheDir = n->cacheDir;
     if (!n->cacheDir.empty()) o.logFile = n->cacheDir + "/probe_log.txt";
+    if (onlyPart >= 0) {
+        std::string r = OnnxBackend::probePart(str(env, modelPath), onlyPart, o);
+        LOGI("probePart: %s", r.substr(0, r.find('\n')).c_str());
+        return env->NewStringUTF(r.c_str());
+    }
     std::string err;
     std::string out;
     try {
