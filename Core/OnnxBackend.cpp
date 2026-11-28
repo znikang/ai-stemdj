@@ -71,6 +71,48 @@ void ORT_API_CALL ortLog(void* param, OrtLoggingLevel severity, const char* /*ca
     if (relevant && sink->text.size() < 6000) sink->text += msg + "\n";
 }
 
+std::unordered_map<std::string, std::string> qnnProviderOptions(const OnnxOptions& o) {
+    std::unordered_map<std::string, std::string> qnn;
+    if (o.qnnOptions.empty()) {
+        qnn = {{"htp_performance_mode", "burst"},
+               {"enable_htp_fp16_precision", "1"}};  // fp32 model, fp16 on the HTP
+    } else {
+        for (const auto& kv : o.qnnOptions) qnn[kv.first] = kv.second;
+    }
+    qnn["backend_path"] = "libQnnHtp.so";
+    return qnn;
+}
+
+// Adds the QNN execution provider to `so`: through Qualcomm's plugin library
+// when one is given (registered once per process), else ORT's built-in QNN.
+void appendQnn(Ort::Env& env, Ort::SessionOptions& so, const OnnxOptions& o,
+               const std::unordered_map<std::string, std::string>& qnn, std::string& report) {
+    if (o.qnnPluginPath.empty()) {
+        so.AppendExecutionProvider("QNN", qnn);
+        return;
+    }
+    // Registration lives in ORT's environment, which is recreated when all
+    // Env handles are gone, so register every time and tolerate "already registered".
+    try {
+        env.RegisterExecutionProviderLibrary("QNNExecutionProvider", o.qnnPluginPath);
+        report += "QNN plugin registered: " + o.qnnPluginPath + "\n";
+    } catch (const Ort::Exception& e) {
+        report += std::string("QNN plugin register: ") + e.what() + "\n";
+    }
+    std::vector<Ort::ConstEpDevice> qnnDevices, npuDevices;
+    for (const auto& d : env.GetEpDevices()) {
+        const std::string ep = d.EpName();
+        const int type = static_cast<int>(d.Device().Type());
+        report += "ep device: " + ep + " (" + d.EpVendor() + "), hw type " + std::to_string(type) + "\n";
+        if (ep == "QNNExecutionProvider") {
+            qnnDevices.push_back(d);
+            if (d.Device().Type() == OrtHardwareDeviceType_NPU) npuDevices.push_back(d);
+        }
+    }
+    if (qnnDevices.empty()) throw std::runtime_error("QNN plugin loaded but reported no device");
+    so.AppendExecutionProvider_V2(env, npuDevices.empty() ? qnnDevices : npuDevices, qnn);
+}
+
 }  // namespace
 
 struct OnnxBackend::Impl {
@@ -151,15 +193,8 @@ bool OnnxBackend::load(const std::string& modelPath, const OnnxOptions& o, std::
             const bool useCtx = !ctx.empty() && fileExists(ctx);
             try {
                 Ort::SessionOptions so = baseOptions();
-                std::unordered_map<std::string, std::string> qnn;
-                if (o.qnnOptions.empty()) {
-                    qnn = {{"htp_performance_mode", "burst"},
-                           {"enable_htp_fp16_precision", "1"}};  // fp32 model, fp16 on the HTP
-                } else {
-                    for (const auto& kv : o.qnnOptions) qnn[kv.first] = kv.second;
-                }
-                qnn["backend_path"] = "libQnnHtp.so";
-                so.AppendExecutionProvider("QNN", qnn);
+                im.log.step("adding QNN execution provider");
+                appendQnn(im.model.env, so, o, qnnProviderOptions(o), im.report);
                 if (!useCtx && !ctx.empty()) {
                     // Dump the compiled graph so the next load skips compilation.
                     so.AddConfigEntry("ep.context_enable", "1");
@@ -210,6 +245,37 @@ bool OnnxBackend::load(const std::string& modelPath, const OnnxOptions& o, std::
     }
     if (!im.loaded && error) *error = err;
     return im.loaded;
+}
+
+std::string OnnxBackend::probeTiny(const std::string& modelPath, const OnnxOptions& o) {
+    LogSink sink;
+    if (!o.logFile.empty()) sink.file = std::fopen(o.logFile.c_str(), "w");
+    std::string report;
+    try {
+        sink.step("tiny probe: " + modelPath);
+        Ort::Env env(ORT_LOGGING_LEVEL_INFO, "stemdj-tiny", ortLog, &sink);
+        Ort::SessionOptions so;
+        so.AddConfigEntry("session.disable_cpu_ep_fallback", "1");  // everything must run on QNN
+        appendQnn(env, so, o, qnnProviderOptions(o), report);
+        sink.step("tiny: creating session");
+        Ort::Session sess(env, modelPath.c_str(), so);
+        sink.step("tiny: session ok, running");
+        std::vector<float> in(8 * 64 * 64, 0.5f);
+        const int64_t shape[4] = {1, 8, 64, 64};
+        Ort::MemoryInfo mem = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+        Ort::Value t = Ort::Value::CreateTensor<float>(mem, in.data(), in.size(), shape, 4);
+        const char* inName = "x";
+        const char* outName = "y";
+        auto out = sess.Run(Ort::RunOptions{nullptr}, &inName, &t, 1, &outName, 1);
+        const float y0 = out[0].GetTensorData<float>()[0];
+        sink.step("tiny: run ok");
+        report = "RESULT npu=1 tiny y0=" + std::to_string(y0) + "\n" + report;
+    } catch (const std::exception& e) {
+        sink.step(std::string("tiny: exception ") + e.what());
+        report = std::string("RESULT error=") + e.what() + "\n" + report;
+    }
+    std::lock_guard<std::mutex> g(sink.m);
+    return report + "--- onnxruntime ---\n" + sink.text;
 }
 
 int OnnxBackend::numStems() const { return impl_->loaded ? impl_->model.nb_sources : 4; }

@@ -11,7 +11,7 @@ permissions:
 env:
   MODEL_URL: https://huggingface.co/datasets/Retrobear/demucs.cpp/resolve/main/ggml-model-htdemucs-4s-f16.bin
   DEMUCS_COMMIT: 4edae497a114de1ccb17ac9b4a2b8fc0144714d7
-  ORT_VERSION: 1.29.0
+  ORT_VERSION: 1.32.0
 
 jobs:
   build:
@@ -35,6 +35,7 @@ jobs:
         run: |
           curl -L --fail --retry 3 -o app/src/main/assets/ggml-model-htdemucs-4s-f16.bin "$MODEL_URL"
           gh release download models -p htdemucs.onnx -D app/src/main/assets --clobber
+          gh release download models -p tiny_npu_check.onnx -D app/src/main/assets --clobber
           ls -lh app/src/main/assets/
 
       - name: Build debug APK

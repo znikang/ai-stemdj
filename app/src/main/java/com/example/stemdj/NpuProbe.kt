@@ -16,8 +16,13 @@ import android.os.Process
 import android.os.RemoteException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+
+/** Pseudo-config: run the tiny Conv+Add model (is the NPU reachable at all?). */
+const val NPU_TINY = "TINY"
+const val NPU_TINY_ASSET = "tiny_npu_check.onnx"
 
 /**
  * QNN provider options tried by "測試 NPU", most conservative first. The
@@ -53,8 +58,11 @@ class NpuProbeService : Service() {
         val config = msg.data.getString(KEY_CONFIG) ?: ""
         val result = try {
             val app = application as StemDJApp
-            val model = app.repo.ensureModel(Engine.NPU)
-            NativeBridge.probeNpu(app.native, model.path, config)
+            if (config == NPU_TINY) {
+                NativeBridge.probeTiny(app.native, app.repo.ensureAsset(NPU_TINY_ASSET).path)
+            } else {
+                NativeBridge.probeNpu(app.native, app.repo.ensureModel(Engine.NPU).path, config)
+            }
         } catch (e: Exception) {
             "RESULT error=${e.message ?: e.javaClass.simpleName}"
         }
@@ -107,13 +115,39 @@ object NpuProber {
                 }
             }
             val intent = Intent(context, NpuProbeService::class.java)
+            val started = System.currentTimeMillis()
             if (!context.bindService(intent, conn, Context.BIND_AUTO_CREATE)) {
                 return@withContext "RESULT error=bind failed"
             }
-            try {
+            val report = try {
                 withTimeoutOrNull(timeoutMs) { result.await() } ?: "RESULT error=timeout"
             } finally {
                 runCatching { context.unbindService(conn) }
             }
+            if (report.startsWith("RESULT crash")) {
+                delay(1500)  // let the system record the exit reason
+                report + "\n" + crashDetails(context, started)
+            } else {
+                report
+            }
         }
+
+    /** What we know about a crashed probe: its load log and the native crash record. */
+    private fun crashDetails(context: Context, since: Long): String {
+        val sb = StringBuilder()
+        val log = java.io.File(java.io.File(context.filesDir, "qnn"), "probe_log.txt")
+        if (log.exists()) {
+            sb.append("--- probe log (last 30) ---\n").append(log.readLines().takeLast(30).joinToString("\n")).append("\n")
+        }
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            val am = context.getSystemService(android.app.ActivityManager::class.java)
+            val info = am.getHistoricalProcessExitReasons(context.packageName, 0, 10)
+                .firstOrNull { it.processName.endsWith(":npuprobe") && it.timestamp >= since - 1000 }
+            if (info != null) {
+                sb.append("--- exit: reason ${info.reason}, ${info.description} ---\n")
+                CrashReporter.nativeCrashSummary(info)?.let { sb.append(it).append("\n") }
+            }
+        }
+        return sb.toString()
+    }
 }

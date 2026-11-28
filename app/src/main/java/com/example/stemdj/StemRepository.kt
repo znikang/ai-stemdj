@@ -55,14 +55,16 @@ class StemRepository(private val context: Context) {
         stemFiles(key, engine).all { it.isFile && it.length() > 44 }
 
     /** Copies the engine's model out of assets on first use. Blocking. */
-    fun ensureModel(engine: Engine): File {
-        val asset = engine.modelAsset
+    fun ensureModel(engine: Engine): File = ensureAsset(engine.modelAsset, engine.label)
+
+    /** Copies an asset to files/models on first use (or when its size changed). Blocking. */
+    fun ensureAsset(asset: String, label: String = asset): File {
         val dir = File(context.filesDir, "models").apply { mkdirs() }
         val target = File(dir, asset)
         val expected = try {
             context.assets.openFd(asset).use { it.length }
         } catch (e: FileNotFoundException) {
-            throw IllegalStateException("找不到 ${engine.label} 的模型檔 $asset")
+            throw IllegalStateException("找不到 $label 的模型檔 $asset")
         }
         if (target.isFile && target.length() == expected) return target
         val tmp = File(dir, "$asset.tmp")

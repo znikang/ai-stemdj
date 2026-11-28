@@ -23,6 +23,9 @@ struct OnnxOptions {
     bool useNpu = false;
     // Where the compiled NPU graph is cached (first compile can take minutes).
     std::string cacheDir;
+    // Path of Qualcomm's QNN plugin execution provider
+    // (libonnxruntime_providers_qnn.so). Empty = ORT's built-in QNN EP.
+    std::string qnnPluginPath;
     // QNN provider options (key, value); empty = built-in defaults.
     std::vector<std::pair<std::string, std::string>> qnnOptions;
     // Cache the compiled NPU graph in cacheDir (off for probing).
@@ -45,6 +48,10 @@ public:
     bool isLoaded() const;
     bool npuActive() const;           // true if the session runs with the QNN EP
     std::string diagnostics() const;  // human-readable load report (NPU status, ORT notes)
+
+    // NPU reachability check with a tiny model (no CPU fallback allowed).
+    // First line: "RESULT npu=1 ..." or "RESULT error=...".
+    static std::string probeTiny(const std::string& modelPath, const OnnxOptions& options);
 
     int numStems() const override;
     void process(const float* left, const float* right, int64_t n, float* out,

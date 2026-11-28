@@ -105,7 +105,7 @@ object CrashReporter {
      * The native tombstone is a protobuf; instead of a full parser, pull out the
      * readable strings that matter: signal/abort text and backtrace libraries/symbols.
      */
-    private fun nativeCrashSummary(info: ApplicationExitInfo): String? {
+    fun nativeCrashSummary(info: ApplicationExitInfo): String? {
         if (Build.VERSION.SDK_INT < 31) return null
         val bytes = runCatching { info.traceInputStream?.use { it.readBytes() } }.getOrNull() ?: return null
         val strings = mutableListOf<String>()

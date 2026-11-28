@@ -23,6 +23,8 @@ object NativeBridge {
     external fun loadModel(handle: Long, engine: Int, modelPath: String, npuConfig: String): String?
     /** NPU probe; call only in the :npuprobe process. First line "RESULT ...". */
     external fun probeNpu(handle: Long, modelPath: String, config: String): String
+    /** Tiny-model NPU reachability check; call only in the :npuprobe process. */
+    external fun probeTiny(handle: Long, modelPath: String): String
     /** @return null on success, otherwise an error message ("cancelled" if cancelled). */
     external fun separate(handle: Long, engine: Int, inWav: String, outDir: String, listener: ProgressListener?): String?
     external fun cancelSeparation(handle: Long)

@@ -111,8 +111,19 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
             val details = StringBuilder()
             var chosen: String? = null
             try {
-                withContext(Dispatchers.IO) { repo.ensureModel(Engine.NPU) }  // copy once, before probing
+                withContext(Dispatchers.IO) {  // copy once, before probing
+                    repo.ensureModel(Engine.NPU)
+                    repo.ensureAsset(NPU_TINY_ASSET)
+                }
+                // 1) Is the NPU reachable at all? (tiny Conv+Add model, NPU only)
+                _state.update { it.copy(npuTest = it.npuTest.copy(progress = "檢查 NPU 能不能用（迷你模型）…")) }
+                val tiny = NpuProber.probe(app, NPU_TINY, timeoutMs = 3 * 60_000L)
+                lines += "迷你模型：" + summarizeProbe(tiny)
+                details.append("=== 迷你模型\n").append(tiny).append("\n")
+                val tinyOk = tiny.startsWith("RESULT npu=1")
+                // 2) The real model with each configuration (only if the NPU works at all).
                 for ((i, cfg) in NPU_CONFIGS.withIndex()) {
+                    if (!tinyOk) break
                     _state.update {
                         it.copy(npuTest = it.npuTest.copy(
                             progress = "測試設定 ${i + 1}/${NPU_CONFIGS.size}（編譯模型可能要幾分鐘）",
@@ -149,6 +160,7 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
             first.startsWith("RESULT crash") -> "當機（NPU 底層中止）"
             first.startsWith("RESULT error") -> "失敗：" + first.removePrefix("RESULT error=").take(80)
             first.startsWith("RESULT npu=0") -> "NPU 沒啟用（改用 CPU）"
+            first.startsWith("RESULT npu=1 tiny") -> "✓ NPU 可以執行"
             first.startsWith("RESULT npu=1") -> {
                 val infer = num("infer")
                 val speed = infer?.let { if (it > 0f) " ≈ %.1f 倍即時".format(10f / it) else "" } ?: ""

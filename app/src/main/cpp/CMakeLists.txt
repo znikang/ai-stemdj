@@ -30,15 +30,11 @@ target_compile_definitions(demucs PRIVATE NDEBUG)  # Eigen bounds checks off: bi
 target_link_options(demucs PUBLIC -fopenmp -static-openmp)
 
 # ---------------------------------------------------------------- ONNX Runtime
-# Headers + libonnxruntime.so from the official AARs on Maven Central:
-# arm64 uses the QNN build (Snapdragon NPU), x86_64 (emulator) the plain one.
+# Headers + libonnxruntime.so from the official AAR on Maven Central. The NPU
+# (QNN) is a plugin execution provider loaded at runtime, not linked here.
 # Keep ORT_VERSION in sync with app/build.gradle.kts (which packages the .so).
-set(ORT_VERSION 1.29.0)
-if(ANDROID_ABI STREQUAL "arm64-v8a")
-    set(ORT_ARTIFACT onnxruntime-android-qnn)
-else()
-    set(ORT_ARTIFACT onnxruntime-android)
-endif()
+set(ORT_VERSION 1.32.0)
+set(ORT_ARTIFACT onnxruntime-android)
 set(ORT_DIR ${CMAKE_BINARY_DIR}/${ORT_ARTIFACT}-${ORT_VERSION})
 if(NOT EXISTS ${ORT_DIR}/headers/onnxruntime_cxx_api.h)
     set(ORT_AAR ${CMAKE_BINARY_DIR}/${ORT_ARTIFACT}-${ORT_VERSION}.aar)

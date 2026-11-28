@@ -5,20 +5,23 @@ plugins {
 }
 
 // ONNX Runtime native libs (keep in sync with ORT_VERSION in CMakeLists.txt).
-// arm64: QNN build (Snapdragon NPU) + Qualcomm's QNN runtime; x86_64: plain build.
-val ortVersion = "1.29.0"
-val qnnVersion = "2.42.0"  // what onnxruntime-android-qnn 1.29.0 is built against (its POM)
+// Plain ORT for all ABIs; on arm64 the NPU comes from Qualcomm's QNN plugin
+// execution provider plus the QNN runtime (HTP backend). The Microsoft
+// built-in QNN build (QNN 2.42) crashed the DSP on a Galaxy Z Fold 8.
+val ortVersion = "1.32.0"
+val qnnPluginVersion = "2.8.0"  // com.qualcomm.qti:onnxruntime-android-qnn (plugin EP)
+val qnnVersion = "2.52.0"       // com.qualcomm.qti:qnn-runtime
 
 val ortNative: Configuration by configurations.creating { isTransitive = false }
 val ortJniDir = layout.buildDirectory.dir("ortJniLibs")
 
 val extractOrtNative by tasks.registering(Sync::class) {
     into(ortJniDir)
-    from({ ortNative.filter { it.name.startsWith("onnxruntime-android-qnn") }.map { zipTree(it) } }) {
-        include("jni/arm64-v8a/libonnxruntime.so")
-    }
     from({ ortNative.filter { it.name.startsWith("onnxruntime-android-$ortVersion") }.map { zipTree(it) } }) {
-        include("jni/x86_64/libonnxruntime.so")
+        include("jni/arm64-v8a/libonnxruntime.so", "jni/x86_64/libonnxruntime.so")
+    }
+    from({ ortNative.filter { it.name.startsWith("onnxruntime-android-qnn") }.map { zipTree(it) } }) {
+        include("jni/arm64-v8a/libonnxruntime_providers_qnn.so")
     }
     from({ ortNative.filter { it.name.startsWith("qnn-runtime") }.map { zipTree(it) } }) {
         // HTP (NPU) backend only, for Hexagon v73+ (Snapdragon 8 Gen 2 and newer).
@@ -128,8 +131,8 @@ android {
 
 dependencies {
     implementation("com.google.oboe:oboe:1.9.3")
-    ortNative("com.microsoft.onnxruntime:onnxruntime-android-qnn:$ortVersion@aar")
     ortNative("com.microsoft.onnxruntime:onnxruntime-android:$ortVersion@aar")
+    ortNative("com.qualcomm.qti:onnxruntime-android-qnn:$qnnPluginVersion@aar")
     ortNative("com.qualcomm.qti:qnn-runtime:$qnnVersion@aar")
 
     implementation(platform("androidx.compose:compose-bom:2024.12.01"))

@@ -37,6 +37,7 @@ struct Native {
     bool onnxWantsNpu = false;
     std::string onnxConfig;
     std::string cacheDir;
+    std::string qnnPluginPath;  // libonnxruntime_providers_qnn.so in the app's lib dir
     std::atomic<bool> cancel{false};
 };
 
@@ -141,6 +142,7 @@ FN(jstring, loadModel)(JNIEnv* env, jobject, jlong h, jint engine, jstring path,
             o.intraOpThreads = workerCores(cores);
             o.useNpu = npu;
             o.qnnOptions = parseOptions(cfg);
+            o.qnnPluginPath = n->qnnPluginPath;
             o.cacheDir = n->cacheDir;
             if (!n->cacheDir.empty()) o.logFile = n->cacheDir + "/ort_log.txt";
             auto b = std::make_unique<OnnxBackend>();
@@ -231,7 +233,13 @@ FN(jstring, separate)(JNIEnv* env, jobject, jlong h, jint engine, jstring inWav,
 FN(void, setPaths)(JNIEnv* env, jobject, jlong h, jstring cacheDir, jstring nativeLibDir) {
     Native* n = N(h);
     n->cacheDir = str(env, cacheDir);
-    const std::string adsp = str(env, nativeLibDir) +
+    const std::string libDir = str(env, nativeLibDir);
+    const std::string plugin = libDir + "/libonnxruntime_providers_qnn.so";
+    if (FILE* f = std::fopen(plugin.c_str(), "rb")) {  // only packaged on arm64
+        std::fclose(f);
+        n->qnnPluginPath = plugin;
+    }
+    const std::string adsp = libDir +
                              ";/system/lib/rfsa/adsp;/system/vendor/lib/rfsa/adsp;/dsp";
     setenv("ADSP_LIBRARY_PATH", adsp.c_str(), 1);
 }
@@ -258,6 +266,7 @@ FN(jstring, probeNpu)(JNIEnv* env, jobject, jlong h, jstring modelPath, jstring 
     o.useNpu = true;
     o.useContextCache = false;
     o.qnnOptions = parseOptions(str(env, config));
+    o.qnnPluginPath = n->qnnPluginPath;
     o.cacheDir = n->cacheDir;
     if (!n->cacheDir.empty()) o.logFile = n->cacheDir + "/probe_log.txt";
     std::string err;
@@ -290,6 +299,19 @@ FN(jstring, probeNpu)(JNIEnv* env, jobject, jlong h, jstring modelPath, jstring 
         out = std::string("RESULT error=") + e.what() + "\n";
     }
     LOGI("probeNpu: %s", out.substr(0, out.find('\n')).c_str());
+    return env->NewStringUTF(out.c_str());
+}
+
+// Tiny-model NPU reachability check (isolated :npuprobe process).
+FN(jstring, probeTiny)(JNIEnv* env, jobject, jlong h, jstring modelPath) {
+    Native* n = N(h);
+    OnnxOptions o;
+    o.useNpu = true;
+    o.qnnPluginPath = n->qnnPluginPath;
+    if (!n->cacheDir.empty()) o.logFile = n->cacheDir + "/probe_log.txt";
+    std::string out = OnnxBackend::probeTiny(str(env, modelPath), o);
+    if (n->qnnPluginPath.empty()) out += "(no QNN plugin in this build/ABI)\n";
+    LOGI("probeTiny: %s", out.substr(0, out.find('\n')).c_str());
     return env->NewStringUTF(out.c_str());
 }
 
