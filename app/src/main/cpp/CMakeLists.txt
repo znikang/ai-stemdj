@@ -64,6 +64,24 @@ target_compile_definitions(demucs_onnx PRIVATE NDEBUG)
 # ---------------------------------------------------------------- Oboe (prefab AAR)
 find_package(oboe REQUIRED CONFIG)
 
+# ---------------------------------------------------------------- LAME (MP3 export, LGPL)
+FetchContent_Declare(
+    lame
+    GIT_REPOSITORY https://github.com/lameproject/lame.git
+    GIT_TAG        1f5cc9487284d5950343aa5d4f70de433468070a  # 3.100
+)
+FetchContent_GetProperties(lame)
+if(NOT lame_POPULATED)
+    FetchContent_Populate(lame)   # sources only: LAME's own build is autotools
+endif()
+file(GLOB LAME_SOURCES ${lame_SOURCE_DIR}/libmp3lame/*.c)
+add_library(mp3lame STATIC ${LAME_SOURCES})
+target_include_directories(mp3lame
+    PUBLIC  ${lame_SOURCE_DIR}/include
+    PRIVATE ${lame_SOURCE_DIR}/libmp3lame ${CMAKE_CURRENT_SOURCE_DIR}/lame)
+target_compile_definitions(mp3lame PRIVATE HAVE_CONFIG_H)
+target_compile_options(mp3lame PRIVATE -O2 -w)
+
 # ---------------------------------------------------------------- our code
 set(CORE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../../../../Core)
 
@@ -75,8 +93,9 @@ add_library(stemdj SHARED
     ${CORE_DIR}/DemucsBackend.cpp
     ${CORE_DIR}/OnnxBackend.cpp
     AudioPlayer.cpp
-    jni_bridge.cpp)
+    jni_bridge.cpp
+    mp3_jni.cpp)
 
 target_include_directories(stemdj PRIVATE ${CORE_DIR})
 target_compile_options(stemdj PRIVATE -Wall -Wextra -O2 -fopenmp)
-target_link_libraries(stemdj demucs demucs_onnx ${ORT_LIB} oboe::oboe log android)
+target_link_libraries(stemdj mp3lame demucs demucs_onnx ${ORT_LIB} oboe::oboe log android)

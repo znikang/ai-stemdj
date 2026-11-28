@@ -51,4 +51,10 @@ object NativeBridge {
 
     /** Fills out = [positionSec, durationSec, playing 0/1, peak, loaded 0/1]. */
     external fun getDeckState(handle: Long, deck: Int, out: FloatArray)
+
+    // MP3 export (LAME): open, feed interleaved stereo 16-bit chunks, finish, close.
+    external fun mp3Open(sampleRate: Int, kbps: Int): Long
+    external fun mp3Encode(enc: Long, pcm: ShortArray, frames: Int): ByteArray?
+    external fun mp3Finish(enc: Long): ByteArray
+    external fun mp3Close(enc: Long)
 }

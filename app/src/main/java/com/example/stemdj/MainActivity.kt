@@ -344,7 +344,16 @@ private fun ExportDialog(index: Int, d: DeckUi, vm: DjViewModel, onDismiss: () -
         title = { Text("匯出 Deck ${if (index == 0) "A" else "B"}") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("存成 WAV 到「音樂/StemDJ」資料夾，點一軌就存一軌", style = MaterialTheme.typography.bodySmall)
+                val ctx = LocalContext.current
+                var mp3 by remember { mutableStateOf(Settings.exportMp3(ctx)) }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("格式", style = MaterialTheme.typography.labelMedium)
+                    FilterChip(selected = mp3, onClick = { mp3 = true; Settings.setExportMp3(ctx, true) },
+                        label = { Text("MP3 320k") })
+                    FilterChip(selected = !mp3, onClick = { mp3 = false; Settings.setExportMp3(ctx, false) },
+                        label = { Text("WAV 無損") })
+                }
+                Text("存到「音樂/StemDJ」資料夾，點一軌就存一軌", style = MaterialTheme.typography.bodySmall)
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     for (s in 0..3) {
                         Button(

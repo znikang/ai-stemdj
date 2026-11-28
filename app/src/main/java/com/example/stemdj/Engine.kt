@@ -40,4 +40,9 @@ object Settings {
     fun npuPartResults(c: Context): String? = prefs(c).getString("npuPartResults", null)
 
     fun setNpuPartResults(c: Context, v: String?) = prefs(c).edit().putString("npuPartResults", v).apply()
+
+    /** Export format: true = MP3 320 kbps, false = WAV. */
+    fun exportMp3(c: Context): Boolean = prefs(c).getBoolean("exportMp3", true)
+
+    fun setExportMp3(c: Context, v: Boolean) = prefs(c).edit().putBoolean("exportMp3", v).apply()
 }

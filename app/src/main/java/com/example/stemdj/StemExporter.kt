@@ -17,20 +17,25 @@ import java.nio.ByteOrder
 
 /**
  * Saves separated stems where other apps can see them:
- *   Music/StemDJ/<song>/<song> - 鼓.wav … (Android 10+: via MediaStore, no permission)
+ *   Music/StemDJ/<song>/<song> - 鼓.mp3 (or .wav) … (Android 10+: via MediaStore, no permission)
  * On Android 8–9 it falls back to the app's own Music folder
  * (Android/data/com.example.stemdj/files/Music/StemDJ/<song>).
  */
 object StemExporter {
 
     private val LABELS = listOf("鼓", "貝斯", "其他", "人聲")
+    private const val MP3_KBPS = 320
 
-    /** Copies the chosen stem WAVs (indices into drums/bass/other/vocals). Returns the folder shown to the user. */
-    fun exportStems(context: Context, stems: List<File>, title: String, which: List<Int>): String {
+    /** Saves each chosen stem (indices into drums/bass/other/vocals) as its own file. Returns the folder shown to the user. */
+    fun exportStems(context: Context, stems: List<File>, title: String, which: List<Int>, mp3: Boolean): String {
         val song = safeName(title)
         for (i in which) {
-            write(context, song, "$song - ${LABELS[i]}.wav") { out ->
-                FileInputStream(stems[i]).use { it.copyTo(out, 1 shl 16) }
+            if (mp3) {
+                encodeMix(context, song, "$song - ${LABELS[i]}.mp3", listOf(stems[i]), mp3 = true)
+            } else {
+                write(context, song, "$song - ${LABELS[i]}.wav", "audio/wav") { out ->
+                    FileInputStream(stems[i]).use { it.copyTo(out, 1 shl 16) }
+                }
             }
         }
         return folderLabel(context, song)
@@ -38,31 +43,44 @@ object StemExporter {
 
     /**
      * Mixes the audible stems (the same rule as the player: if any stem is
-     * soloed only soloed stems play, otherwise all unmuted ones) into one WAV.
+     * soloed only soloed stems play, otherwise all unmuted ones) into one file.
      * Returns the folder shown to the user, or throws if nothing is audible.
      */
-    fun exportMix(context: Context, stems: List<File>, title: String, muted: List<Boolean>, solo: List<Boolean>): String {
+    fun exportMix(context: Context, stems: List<File>, title: String, muted: List<Boolean>, solo: List<Boolean>, mp3: Boolean): String {
         val anySolo = solo.any { it }
         val audible = stems.indices.filter { if (anySolo) solo[it] else !muted[it] }
         if (audible.isEmpty()) throw IllegalStateException("全部靜音了，沒有東西可以匯出")
         val song = safeName(title)
+        val ext = if (mp3) "mp3" else "wav"
         val name = when {
-            audible.size == 4 -> "$song - 混音.wav"
-            audible == listOf(0, 1, 2) -> "$song - 伴奏.wav"
-            else -> "$song - " + audible.joinToString("+") { LABELS[it] } + ".wav"
+            audible.size == 4 -> "$song - 混音.$ext"
+            audible == listOf(0, 1, 2) -> "$song - 伴奏.$ext"
+            else -> "$song - " + audible.joinToString("+") { LABELS[it] } + ".$ext"
         }
-        val inputs = audible.map { openWav(stems[it]) }
+        encodeMix(context, song, name, audible.map { stems[it] }, mp3)
+        return folderLabel(context, song)
+    }
+
+    /** Sums the given 16-bit stereo WAVs and writes the result as WAV or MP3. */
+    private fun encodeMix(context: Context, song: String, name: String, files: List<File>, mp3: Boolean) {
+        val inputs = files.map { openWav(it) }
+        var enc = 0L
         try {
             val first = inputs[0]
             if (inputs.any { it.sampleRate != first.sampleRate || it.channels != 2 })
                 throw IOException("分軌格式不一致")
             val frames = inputs.minOf { it.dataBytes } / 4
-            write(context, song, name) { raw ->
+            if (mp3) {
+                enc = NativeBridge.mp3Open(first.sampleRate, MP3_KBPS)
+                if (enc == 0L) throw IOException("MP3 編碼器無法啟動")
+            }
+            write(context, song, name, if (mp3) "audio/mpeg" else "audio/wav") { raw ->
                 val out = BufferedOutputStream(raw, 1 shl 16)
-                out.write(wavHeader(first.sampleRate, frames))
-                val chunk = 4096 // frames
+                if (!mp3) out.write(wavHeader(first.sampleRate, frames))
+                val chunk = 8192 // frames
                 val inBuf = ByteArray(chunk * 4)
                 val acc = IntArray(chunk * 2)
+                val pcm = ShortArray(chunk * 2)
                 val outBuf = ByteBuffer.allocate(chunk * 4).order(ByteOrder.LITTLE_ENDIAN)
                 var left = frames
                 while (left > 0) {
@@ -73,17 +91,23 @@ object StemExporter {
                         val bb = ByteBuffer.wrap(inBuf, 0, n * 4).order(ByteOrder.LITTLE_ENDIAN)
                         for (k in 0 until n * 2) acc[k] += bb.short.toInt()
                     }
-                    outBuf.clear()
-                    for (k in 0 until n * 2) outBuf.putShort(acc[k].coerceIn(-32768, 32767).toShort())
-                    out.write(outBuf.array(), 0, n * 4)
+                    for (k in 0 until n * 2) pcm[k] = acc[k].coerceIn(-32768, 32767).toShort()
+                    if (mp3) {
+                        out.write(NativeBridge.mp3Encode(enc, pcm, n) ?: throw IOException("MP3 編碼失敗"))
+                    } else {
+                        outBuf.clear()
+                        for (k in 0 until n * 2) outBuf.putShort(pcm[k])
+                        out.write(outBuf.array(), 0, n * 4)
+                    }
                     left -= n
                 }
+                if (mp3) out.write(NativeBridge.mp3Finish(enc))
                 out.flush()
             }
         } finally {
+            if (enc != 0L) NativeBridge.mp3Close(enc)
             inputs.forEach { it.stream.close() }
         }
-        return folderLabel(context, song)
     }
 
     // ------------------------------------------------------------------ helpers
@@ -151,7 +175,7 @@ object StemExporter {
     private fun legacyDir(context: Context) =
         File(context.getExternalFilesDir(Environment.DIRECTORY_MUSIC), "StemDJ")
 
-    private fun write(context: Context, song: String, fileName: String, body: (OutputStream) -> Unit) {
+    private fun write(context: Context, song: String, fileName: String, mime: String, body: (OutputStream) -> Unit) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val resolver = context.contentResolver
             val collection = MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
@@ -168,7 +192,7 @@ object StemExporter {
             }
             val values = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
-                put(MediaStore.MediaColumns.MIME_TYPE, "audio/wav")
+                put(MediaStore.MediaColumns.MIME_TYPE, mime)
                 put(MediaStore.MediaColumns.RELATIVE_PATH, relPath)
                 put(MediaStore.MediaColumns.IS_PENDING, 1)
             }
