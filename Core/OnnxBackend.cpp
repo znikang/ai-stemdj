@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <fstream>
+#include <sstream>
 #include <functional>
 #include <unordered_map>
 #include <vector>
@@ -131,6 +132,119 @@ struct OnnxBackend::Impl {
     }
 };
 
+namespace {
+
+bool endsWith(const std::string& s, const std::string& suffix) {
+    return s.size() >= suffix.size() && s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+// A ".txt" model path is a manifest of a split model:
+//   inputs <names...> / outputs <names...> / part <file> (one line per part)
+struct Manifest {
+    std::vector<std::string> inputs, outputs, parts;
+};
+
+bool readManifest(const std::string& path, Manifest& m, std::string* error) {
+    std::ifstream f(path);
+    if (!f) {
+        if (error) *error = "cannot open " + path;
+        return false;
+    }
+    const std::string dir = path.substr(0, path.find_last_of('/') + 1);
+    std::string line;
+    while (std::getline(f, line)) {
+        std::istringstream ls(line);
+        std::string key, word;
+        ls >> key;
+        if (key == "inputs") {
+            while (ls >> word) m.inputs.push_back(word);
+        } else if (key == "outputs") {
+            while (ls >> word) m.outputs.push_back(word);
+        } else if (key == "part" && (ls >> word)) {
+            m.parts.push_back(dir + word);
+        }
+    }
+    if (m.inputs.empty() || m.outputs.empty() || m.parts.empty()) {
+        if (error) *error = "bad model manifest " + path;
+        return false;
+    }
+    return true;
+}
+
+std::vector<std::string> partFiles(const std::string& modelPath) {
+    if (!endsWith(modelPath, ".txt")) return {modelPath};
+    Manifest m;
+    readManifest(modelPath, m, nullptr);
+    return m.parts;
+}
+
+std::string ctxFile(const std::string& base, int part) { return base + "_p" + std::to_string(part) + ".onnx"; }
+
+}  // namespace
+
+// Creates the session(s) for a single .onnx model or a split-model manifest.
+// `options(i, file)` returns the session options and the file to load for
+// part i (it may substitute a cached compiled-context file).
+template <typename OptionsFn>
+static bool loadFilesImpl(demucsonnx::demucs_model& model, LogSink& log, const std::string& modelPath,
+                          const OptionsFn& options, std::string* error) {
+    model.sess.reset();
+    model.parts.clear();
+    model.input_names.clear();
+    model.output_names.clear();
+    model.input_names_ptrs.clear();
+    model.output_names_ptrs.clear();
+
+    if (!endsWith(modelPath, ".txt")) {
+        auto opt = options(0, modelPath);
+        std::vector<char> bytes;
+        if (!readFile(opt.second, bytes, error)) return false;
+        log.step("creating session: " + opt.second);
+        const bool ok = demucsonnx::load_model(bytes, model, opt.first);
+        log.step(std::string("session ") + (ok ? "ok" : "failed"));
+        if (!ok && error) *error = "unexpected model outputs";
+        return ok;
+    }
+
+    Manifest m;
+    if (!readManifest(modelPath, m, error)) return false;
+    Ort::AllocatorWithDefaultOptions alloc;
+    for (size_t i = 0; i < m.parts.size(); ++i) {
+        auto opt = options(static_cast<int>(i), m.parts[i]);
+        log.step("part " + std::to_string(i) + "/" + std::to_string(m.parts.size()) +
+                 ": creating session from " + opt.second);
+        demucsonnx::model_part part;
+        part.sess = std::make_unique<Ort::Session>(model.env, opt.second.c_str(), opt.first);
+        for (size_t k = 0; k < part.sess->GetInputCount(); ++k)
+            part.in.push_back(part.sess->GetInputNameAllocated(k, alloc).get());
+        for (size_t k = 0; k < part.sess->GetOutputCount(); ++k)
+            part.out.push_back(part.sess->GetOutputNameAllocated(k, alloc).get());
+        log.step("part " + std::to_string(i) + ": ok");
+        model.parts.push_back(std::move(part));
+    }
+    for (auto& part : model.parts) {  // pointers after the vectors stopped moving
+        for (auto& n : part.in) part.in_ptrs.push_back(n.c_str());
+        for (auto& n : part.out) part.out_ptrs.push_back(n.c_str());
+    }
+    model.input_names = m.inputs;
+    model.output_names = m.outputs;
+    for (auto& n : model.input_names) model.input_names_ptrs.push_back(n.c_str());
+    for (auto& n : model.output_names) model.output_names_ptrs.push_back(n.c_str());
+
+    // nb_sources = dim 1 of the first model output, as in load_model().
+    for (auto& part : model.parts)
+        for (size_t k = 0; k < part.out.size(); ++k)
+            if (part.out[k] == model.output_names[0]) {
+                auto shape = part.sess->GetOutputTypeInfo(k).GetTensorTypeAndShapeInfo().GetShape();
+                model.nb_sources = shape.size() > 1 ? static_cast<int>(shape[1]) : 0;
+            }
+    if (model.nb_sources <= 0) {
+        if (error) *error = "cannot find model output " + model.output_names[0];
+        return false;
+    }
+    return true;
+}
+
 OnnxBackend::OnnxBackend() : impl_(std::make_unique<Impl>()) {}
 OnnxBackend::~OnnxBackend() = default;
 
@@ -151,6 +265,7 @@ bool OnnxBackend::load(const std::string& modelPath, int intraOpThreads, std::st
     o.lowMemory = lowMemory;
     return load(modelPath, o, error);
 }
+
 
 bool OnnxBackend::load(const std::string& modelPath, const OnnxOptions& o, std::string* error) {
     impl_ = std::make_unique<Impl>();
@@ -180,32 +295,33 @@ bool OnnxBackend::load(const std::string& modelPath, const OnnxOptions& o, std::
 
     std::string err;
     if (o.useNpu) {
-        // Cache file name depends on the options: a graph compiled with other
-        // settings must not be reused.
+        // Compiled-graph cache name depends on the options and the model:
+        // a graph compiled with other settings must not be reused.
         std::string optKey;
         for (const auto& kv : o.qnnOptions) optKey += kv.first + "=" + kv.second + ";";
-        const std::string ctx = (o.cacheDir.empty() || !o.useContextCache)
-                                    ? ""
-                                    : o.cacheDir + "/htdemucs_qnn_ctx_" +
-                                          std::to_string(std::hash<std::string>{}(optKey) % 1000000) + ".onnx";
+        const std::string ctxBase =
+            (o.cacheDir.empty() || !o.useContextCache)
+                ? ""
+                : o.cacheDir + "/htdemucs_qnn_" +
+                      std::to_string(std::hash<std::string>{}(optKey + "|" + modelPath) % 1000000);
         im.log.step("qnn options: " + (optKey.empty() ? std::string("(defaults)") : optKey));
         for (int attempt = 0; attempt < 2 && !im.loaded; ++attempt) {
-            const bool useCtx = !ctx.empty() && fileExists(ctx);
+            const int nParts = std::max<int>(1, static_cast<int>(partFiles(modelPath).size()));
+            bool useCtx = !ctxBase.empty();
+            for (int i = 0; i < nParts && useCtx; ++i) useCtx = fileExists(ctxFile(ctxBase, i));
             try {
-                Ort::SessionOptions so = baseOptions();
-                im.log.step("adding QNN execution provider");
-                appendQnn(im.model.env, so, o, qnnProviderOptions(o), im.report);
-                if (!useCtx && !ctx.empty()) {
-                    // Dump the compiled graph so the next load skips compilation.
-                    so.AddConfigEntry("ep.context_enable", "1");
-                    so.AddConfigEntry("ep.context_file_path", ctx.c_str());
-                }
-                std::vector<char> bytes;
-                if (!readFile(useCtx ? ctx : modelPath, bytes, &err)) throw std::runtime_error(err);
-                im.resetModelNames();
-                im.log.step(std::string("creating QNN session from ") + (useCtx ? "cached context" : "model"));
-                im.loaded = demucsonnx::load_model(bytes, im.model, so);
-                im.log.step(std::string("QNN session ") + (im.loaded ? "ok" : "failed"));
+                im.loaded = loadFilesImpl(im.model, im.log, modelPath, [&](int i, const std::string& file) {
+                    Ort::SessionOptions so = baseOptions();
+                    appendQnn(im.model.env, so, o, qnnProviderOptions(o), im.report);
+                    if (useCtx) return std::make_pair(std::move(so), ctxFile(ctxBase, i));
+                    if (!ctxBase.empty()) {
+                        // Dump the compiled graph so the next load skips compilation.
+                        const std::string ctx = ctxFile(ctxBase, i);
+                        so.AddConfigEntry("ep.context_enable", "1");
+                        so.AddConfigEntry("ep.context_file_path", ctx.c_str());
+                    }
+                    return std::make_pair(std::move(so), file);
+                }, &err);
                 im.npu = im.loaded;
                 im.report += useCtx ? "NPU: loaded cached compiled model\n"
                                     : "NPU: compiled model for this device\n";
@@ -214,8 +330,8 @@ bool OnnxBackend::load(const std::string& modelPath, const OnnxOptions& o, std::
                 im.report += std::string("NPU attempt failed: ") + e.what() + "\n";
                 im.loaded = false;
                 im.npu = false;
-                if (useCtx) {
-                    std::remove(ctx.c_str());  // stale cache (e.g. after an update): recompile
+                if (useCtx) {  // stale cache (e.g. after an update): delete, recompile
+                    for (int i = 0; i < nParts; ++i) std::remove(ctxFile(ctxBase, i).c_str());
                 } else {
                     break;
                 }
@@ -226,17 +342,9 @@ bool OnnxBackend::load(const std::string& modelPath, const OnnxOptions& o, std::
 
     if (!im.loaded) {
         try {
-            std::vector<char> bytes;
-            if (!readFile(modelPath, bytes, &err)) {
-                if (error) *error = err;
-                return false;
-            }
-            Ort::SessionOptions so = baseOptions();
-            im.resetModelNames();
-            im.log.step("creating CPU session");
-            im.loaded = demucsonnx::load_model(bytes, im.model, so);
-            im.log.step(std::string("CPU session ") + (im.loaded ? "ok" : "failed"));
-            if (!im.loaded) err = "unexpected model outputs";
+            im.loaded = loadFilesImpl(im.model, im.log, modelPath, [&](int, const std::string& file) {
+                return std::make_pair(baseOptions(), file);
+            }, &err);
             im.report += "CPU: " + std::string(im.loaded ? "ok" : "failed") + "\n";
         } catch (const std::exception& e) {
             err = std::string("onnxruntime: ") + e.what();

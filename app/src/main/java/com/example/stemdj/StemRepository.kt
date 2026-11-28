@@ -54,8 +54,19 @@ class StemRepository(private val context: Context) {
     fun isSeparated(key: String, engine: Engine) =
         stemFiles(key, engine).all { it.isFile && it.length() > 44 }
 
-    /** Copies the engine's model out of assets on first use. Blocking. */
-    fun ensureModel(engine: Engine): File = ensureAsset(engine.modelAsset, engine.label)
+    /**
+     * Copies the engine's model out of assets on first use. Blocking.
+     * A ".txt" model is a split-model manifest: its "part" files are copied too.
+     */
+    fun ensureModel(engine: Engine): File {
+        val main = ensureAsset(engine.modelAsset, engine.label)
+        if (main.name.endsWith(".txt")) {
+            main.readLines().filter { it.startsWith("part ") }
+                .forEach { ensureAsset(it.removePrefix("part ").trim(), engine.label) }
+            File(main.parentFile, "htdemucs.onnx").delete()  // unsplit model from older builds
+        }
+        return main
+    }
 
     /** Copies an asset to files/models on first use (or when its size changed). Blocking. */
     fun ensureAsset(asset: String, label: String = asset): File {

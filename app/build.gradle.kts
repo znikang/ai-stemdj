@@ -101,7 +101,7 @@ android {
 
     // Keep the models uncompressed in the APK so they can be copied fast.
     androidResources {
-        noCompress += listOf("bin", "onnx")
+        noCompress += listOf("bin", "onnx", "txt")
     }
 
     packaging {

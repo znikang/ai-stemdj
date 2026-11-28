@@ -13,6 +13,9 @@
 #include <unsupported/Eigen/FFT>
 #include <unsupported/Eigen/MatrixFunctions>
 #include <vector>
+#include <cstring>
+#include <stdexcept>
+#include <unordered_map>
 #include <Eigen/Dense>
 #include <onnxruntime_cxx_api.h>
 #include <unsupported/Eigen/CXX11/Tensor>
@@ -82,16 +85,54 @@ void RunONNXInference(
     struct demucsonnx::demucs_model &model,
     struct demucsonnx::demucs_segment_buffers &buffers
 ) {
-    // Run the model
-    model.sess->Run(
-        demucsonnx::run_options,
-        model.input_names_ptrs.data(),
-        buffers.input_tensors.data(),
-        buffers.input_tensors.size(),
-        model.output_names_ptrs.data(),
-        buffers.output_tensors.data(),
-        model.output_names_ptrs.size()
-    );
+    if (model.parts.empty()) {
+        // Run the model
+        model.sess->Run(
+            demucsonnx::run_options,
+            model.input_names_ptrs.data(),
+            buffers.input_tensors.data(),
+            buffers.input_tensors.size(),
+            model.output_names_ptrs.data(),
+            buffers.output_tensors.data(),
+            model.output_names_ptrs.size()
+        );
+        return;
+    }
+
+    // StemDJ: chained parts. Values are looked up by tensor name; each part's
+    // outputs stay alive until the end of this call.
+    const OrtApi& api = Ort::GetApi();
+    std::unordered_map<std::string, const OrtValue*> values;
+    for (size_t i = 0; i < model.input_names.size(); ++i)
+        values[model.input_names[i]] = buffers.input_tensors[i];
+    std::vector<std::vector<Ort::Value>> keep;
+    keep.reserve(model.parts.size());
+    for (auto& part : model.parts) {
+        std::vector<const OrtValue*> ins;
+        ins.reserve(part.in.size());
+        for (const auto& name : part.in) {
+            auto it = values.find(name);
+            if (it == values.end()) throw std::runtime_error("missing tensor for part input: " + name);
+            ins.push_back(it->second);
+        }
+        std::vector<OrtValue*> outs(part.out.size(), nullptr);
+        Ort::ThrowOnError(api.Run(*part.sess, demucsonnx::run_options, part.in_ptrs.data(), ins.data(),
+                                  ins.size(), part.out_ptrs.data(), outs.size(), outs.data()));
+        keep.emplace_back();
+        keep.back().reserve(outs.size());
+        for (OrtValue* v : outs) keep.back().emplace_back(v);  // takes ownership
+        for (size_t k = 0; k < outs.size(); ++k) values[part.out[k]] = keep.back()[k];
+    }
+    for (size_t i = 0; i < model.output_names.size(); ++i) {
+        auto it = values.find(model.output_names[i]);
+        if (it == values.end()) throw std::runtime_error("missing model output: " + model.output_names[i]);
+        Ort::ConstValue src(it->second);
+        const size_t n = src.GetTensorTypeAndShapeInfo().GetElementCount();
+        const size_t m = buffers.output_tensors[i].GetTensorTypeAndShapeInfo().GetElementCount();
+        if (n != m) throw std::runtime_error("output size mismatch: " + model.output_names[i]);
+        std::memcpy(buffers.output_tensors[i].GetTensorMutableData<float>(), src.GetTensorData<float>(),
+                    n * sizeof(float));
+    }
 }
 
 // run core demucs inference using onnx

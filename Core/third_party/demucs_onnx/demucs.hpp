@@ -9,6 +9,7 @@
 #include <iostream>
 #include <string>
 #include <vector>
+#include <memory>
 #include <onnxruntime_cxx_api.h>
 
 namespace demucsonnx
@@ -22,8 +23,18 @@ using ProgressCallback = std::function<void(float, const std::string &)>;
 const int FREQ_BRANCH_LEN = 336;
 const int TIME_BRANCH_LEN_IN = 343980;
 
+// One piece of a model split into consecutive parts (StemDJ addition): the
+// whole htdemucs graph is too large for on-device NPU compilation, so it can
+// be run as several smaller sessions chained by tensor name.
+struct model_part {
+    std::unique_ptr<Ort::Session> sess;
+    std::vector<std::string> in, out;
+    std::vector<const char*> in_ptrs, out_ptrs;
+};
+
 struct demucs_model {
     std::unique_ptr<Ort::Session> sess;        // Smart pointer to allow "empty" state
+    std::vector<model_part> parts;             // non-empty: run these instead of sess
     int nb_sources = 0;
     Ort::Env env{nullptr};  // assigned by OnnxBackend (custom logger) before load_model
     std::vector<std::string> input_names;      // Persistent input names

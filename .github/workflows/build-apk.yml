@@ -34,8 +34,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           curl -L --fail --retry 3 -o app/src/main/assets/ggml-model-htdemucs-4s-f16.bin "$MODEL_URL"
-          gh release download models -p htdemucs.onnx -D app/src/main/assets --clobber
-          gh release download models -p tiny_npu_check.onnx -D app/src/main/assets --clobber
+          gh release download models -p "htdemucs.part*.onnx" -p htdemucs_parts.txt -p tiny_npu_check.onnx \
+            -D app/src/main/assets --clobber
           ls -lh app/src/main/assets/
 
       - name: Build debug APK
@@ -85,7 +85,8 @@ jobs:
           SONAME=$(readelf -d /tmp/ort/lib/libonnxruntime.so | sed -n 's/.*SONAME.*\[\(.*\)\]/\1/p')
           [ -n "$SONAME" ] && [ "$SONAME" != libonnxruntime.so ] && ln -sf libonnxruntime.so /tmp/ort/lib/$SONAME
           ls -la /tmp/ort/lib /tmp/ort/include
-          gh release download models -p htdemucs.onnx -D /tmp --clobber
+          mkdir -p /tmp/parts
+          gh release download models -p "htdemucs.part*.onnx" -p htdemucs_parts.txt -D /tmp/parts --clobber
           sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
 
       - name: Make 30 s test clip
@@ -113,7 +114,7 @@ jobs:
           mkdir -p /tmp/out1 /tmp/outN
           mkdir -p /tmp/outO
           echo "=== demucs.cpp, 2 windows"; ./separate_real /tmp/model.bin /tmp/in.wav /tmp/outN 2
-          echo "=== ONNX Runtime";          ./separate_real /tmp/htdemucs.onnx /tmp/in.wav /tmp/outO 1 12 6 onnx
+          echo "=== ONNX Runtime";          ./separate_real /tmp/parts/htdemucs_parts.txt /tmp/in.wav /tmp/outO 1 12 6 onnx
 
   # Peak memory and speed per number of parallel windows (no sanitizers),
   # used to size the thread count on phones.
@@ -140,7 +141,8 @@ jobs:
           SONAME=$(readelf -d /tmp/ort/lib/libonnxruntime.so | sed -n 's/.*SONAME.*\[\(.*\)\]/\1/p')
           [ -n "$SONAME" ] && [ "$SONAME" != libonnxruntime.so ] && ln -sf libonnxruntime.so /tmp/ort/lib/$SONAME
           ls -la /tmp/ort/lib /tmp/ort/include
-          gh release download models -p htdemucs.onnx -D /tmp --clobber
+          mkdir -p /tmp/parts
+          gh release download models -p "htdemucs.part*.onnx" -p htdemucs_parts.txt -D /tmp/parts --clobber
           sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
       - name: Make 80 s test clip
         run: |
@@ -158,8 +160,7 @@ jobs:
         run: |
           nproc
           mkdir -p /tmp/oo /tmp/o1 /tmp/o2
-          ./sep /tmp/htdemucs.onnx /tmp/in.wav /tmp/oo 1 20 20 onnx | grep -E "onnx:|separated|OK"
-          STEMDJ_ORT_ARENA=1 ./sep /tmp/htdemucs.onnx /tmp/in.wav /tmp/oo 1 20 20 onnx | grep -E "onnx:|separated|OK"
+          ./sep /tmp/parts/htdemucs_parts.txt /tmp/in.wav /tmp/oo 1 20 20 onnx | grep -E "onnx:|separated|OK"
           # demucs.cpp reference (measured 2026-11-28): 1 window 0.22x realtime / 2553 MB,
           # 2 windows 0.33x / 4722 MB. Not re-run every build to keep CI fast.
 

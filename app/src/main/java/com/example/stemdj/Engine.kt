@@ -5,8 +5,10 @@ import android.os.Build
 
 /** Separation engines the user can switch between (same htdemucs model, different runtimes). */
 enum class Engine(val id: Int, val label: String, val modelAsset: String, val dirName: String) {
-    NPU(2, "NPU", "htdemucs.onnx", "npu"),
-    ONNX(1, "ONNX (CPU)", "htdemucs.onnx", "onnx"),
+    // Split into 8 parts (htdemucs_parts.txt lists them): the NPU compiles each
+    // part separately; the whole graph ran out of memory during NPU compilation.
+    NPU(2, "NPU", "htdemucs_parts.txt", "npu"),
+    ONNX(1, "ONNX (CPU)", "htdemucs_parts.txt", "onnx"),
     DEMUCS_CPP(0, "demucs.cpp", "ggml-model-htdemucs-4s-f16.bin", "demucscpp");
 
     /** NPU needs a Qualcomm Snapdragon (Hexagon) chip and an arm64 build. */
