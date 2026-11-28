@@ -59,8 +59,11 @@ for p in range(n_parts):
 # Tensors that don't depend on the audio (Constant/Shape chains): passing them
 # between parts as inputs makes e.g. Reshape targets "unknown" to the NPU, so
 # they are baked into the consuming part as initializers instead.
+# Shape/Size outputs are constant too: every shape in this model is static.
 dyn = set(graph_inputs)
 for n in nodes:
+    if n.op_type in ("Shape", "Size"):
+        continue
     if any(i in dyn for i in n.input if i):
         dyn.update(n.output)
 
