@@ -157,9 +157,10 @@ jobs:
         run: |
           nproc
           mkdir -p /tmp/oo /tmp/o1 /tmp/o2
-          ./sep /tmp/htdemucs.onnx /tmp/in.wav /tmp/oo 1 20 20 onnx | grep -E "separated|OK"
-          ./sep /tmp/model.bin /tmp/in.wav /tmp/o1 1 20 20 cpp | grep -E "separated|OK"
-          ./sep /tmp/model.bin /tmp/in.wav /tmp/o2 2 20 20 cpp | grep -E "separated|OK"
+          ./sep /tmp/htdemucs.onnx /tmp/in.wav /tmp/oo 1 20 20 onnx | grep -E "onnx:|separated|OK"
+          STEMDJ_ORT_ARENA=1 ./sep /tmp/htdemucs.onnx /tmp/in.wav /tmp/oo 1 20 20 onnx | grep -E "onnx:|separated|OK"
+          # demucs.cpp reference (measured 2026-11-28): 1 window 0.22x realtime / 2553 MB,
+          # 2 windows 0.33x / 4722 MB. Not re-run every build to keep CI fast.
 
   # Install the APK on an emulator, import an MP3, and capture what happens.
   emulator-test:

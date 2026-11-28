@@ -17,7 +17,11 @@ public:
     ~OnnxBackend() override;
 
     // intraOpThreads: threads ORT uses inside one inference call.
-    bool load(const std::string& modelPath, int intraOpThreads, std::string* error = nullptr);
+    // lowMemory: no CPU memory arena / memory-pattern preallocation. The
+    // default arena grows by doubling and peaked at ~5.3 GB on htdemucs,
+    // which gets the app killed on phones.
+    bool load(const std::string& modelPath, int intraOpThreads, std::string* error = nullptr,
+              bool lowMemory = true);
     bool isLoaded() const;
 
     int numStems() const override;

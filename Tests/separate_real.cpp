@@ -32,7 +32,9 @@ int main(int argc, char** argv) {
         auto b = std::make_unique<OnnxBackend>();
         std::string err;
         const int intra = static_cast<int>(std::thread::hardware_concurrency());
-        if (!b->load(argv[1], intra, &err)) {
+        const bool arena = std::getenv("STEMDJ_ORT_ARENA") != nullptr;  // old default, for comparison
+        std::printf("onnx: %s\n", arena ? "arena (default ORT allocator)" : "low-memory");
+        if (!b->load(argv[1], intra, &err, !arena)) {
             std::fprintf(stderr, "onnx model load failed: %s\n", err.c_str());
             return 2;
         }

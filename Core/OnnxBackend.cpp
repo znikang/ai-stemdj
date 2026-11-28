@@ -18,7 +18,8 @@ OnnxBackend::~OnnxBackend() = default;
 
 bool OnnxBackend::isLoaded() const { return impl_->loaded; }
 
-bool OnnxBackend::load(const std::string& modelPath, int intraOpThreads, std::string* error) {
+bool OnnxBackend::load(const std::string& modelPath, int intraOpThreads, std::string* error,
+                       bool lowMemory) {
     std::vector<char> bytes;
     {
         std::ifstream f(modelPath, std::ios::binary | std::ios::ate);
@@ -39,6 +40,11 @@ bool OnnxBackend::load(const std::string& modelPath, int intraOpThreads, std::st
         so.SetIntraOpNumThreads(std::max(1, intraOpThreads));
         so.SetInterOpNumThreads(1);
         so.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+        if (lowMemory) {
+            so.DisableCpuMemArena();
+            so.DisableMemPattern();
+            so.AddConfigEntry("session.use_device_allocator_for_initializers", "1");
+        }
         impl_ = std::make_unique<Impl>();  // fresh model/env on reload
         impl_->loaded = demucsonnx::load_model(bytes, impl_->model, so);
         if (!impl_->loaded && error) *error = "unexpected model outputs";
