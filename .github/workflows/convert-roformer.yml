@@ -1,0 +1,65 @@
+name: Convert BS-RoFormer SW
+
+# Exports BS-RoFormer SW (6 stems: bass drums other vocals guitar piano) to a
+# chain of ONNX parts with the STFT outside the graph, verifies it against
+# PyTorch and publishes it as release "models-roformer".
+# Weights: CC-BY-NC-SA-4.0 (non-commercial), by jarredou; hosted by enerjazzer.
+on:
+  workflow_dispatch:
+    inputs:
+      frames:
+        description: "STFT frames per chunk (512 = 5.9 s)"
+        default: "512"
+  push:
+    branches: [main]
+    paths: [".github/workflows/convert-roformer.yml", ".github/scripts/export_roformer.py", ".github/scripts/verify_roformer.py"]
+
+permissions:
+  contents: write
+
+env:
+  MSST_COMMIT: 732b0d94ffa3b57ff9df60071b0a1fea160ef2b4
+  HF: https://huggingface.co/enerjazzer/BS-ROFO-SW-Fixed/resolve/main
+  FRAMES: ${{ github.event.inputs.frames || '512' }}
+
+jobs:
+  convert:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install
+        run: |
+          git clone https://github.com/ZFTurbo/Music-Source-Separation-Training /tmp/msst
+          git -C /tmp/msst checkout $MSST_COMMIT
+          pip install torch==2.4.1 --index-url https://download.pytorch.org/whl/cpu
+          pip install "numpy<2" onnx==1.16.2 onnxruntime==1.20.0 einops rotary-embedding-torch beartype pyyaml librosa soundfile
+      - name: Download checkpoint
+        run: |
+          mkdir -p /tmp/w
+          curl -fL --retry 3 -o /tmp/w/model.yaml "$HF/BS-Rofo-SW-Fixed.yaml"
+          curl -fL --retry 3 -o /tmp/w/model.ckpt "$HF/BS-Rofo-SW-Fixed.ckpt"
+          ls -la /tmp/w
+          cat /tmp/w/model.yaml
+      - name: Export
+        run: |
+          python .github/scripts/export_roformer.py --msst /tmp/msst --config /tmp/w/model.yaml \
+            --ckpt /tmp/w/model.ckpt --out /tmp/rf --frames $FRAMES --groups 8 --fp16-weights
+          cat /tmp/rf/roformer_parts.txt
+          du -sh /tmp/rf
+      - name: Verify against PyTorch (and time on CPU)
+        run: |
+          nproc
+          python .github/scripts/verify_roformer.py --msst /tmp/msst --config /tmp/w/model.yaml \
+            --ckpt /tmp/w/model.ckpt --dir /tmp/rf --tol 1e-2 --threads 4
+      - name: Publish as release "models-roformer"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view models-roformer >/dev/null 2>&1 || \
+            gh release create models-roformer --title "Models: BS-RoFormer SW" \
+              --notes "BS-RoFormer SW (6 stems) exported to ONNX parts. Weights CC-BY-NC-SA-4.0 (jarredou), non-commercial."
+          gh release upload models-roformer /tmp/rf/roformer_parts.txt /tmp/rf/roformer_p*.onnx --clobber
