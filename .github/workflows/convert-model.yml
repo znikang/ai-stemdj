@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: [".github/workflows/convert-model.yml", ".github/scripts/verify_onnx.py"]
+    paths: [".github/workflows/convert-model.yml", ".github/scripts/verify_onnx.py", ".github/scripts/make_tiny_onnx.py"]
 
 permissions:
   contents: write
@@ -34,10 +34,12 @@ jobs:
           test -s /tmp/models/htdemucs.onnx
       - name: Verify against PyTorch
         run: python .github/scripts/verify_onnx.py /tmp/models/htdemucs.onnx
+      - name: Tiny NPU check model
+        run: python .github/scripts/make_tiny_onnx.py /tmp/models/tiny_npu_check.onnx
       - name: Publish as release "models"
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release view models >/dev/null 2>&1 || \
             gh release create models --title "Models" --notes "htdemucs.onnx exported from facebookresearch/demucs (MIT) via sevagh/demucs.onnx"
-          gh release upload models /tmp/models/htdemucs.onnx --clobber
+          gh release upload models /tmp/models/htdemucs.onnx /tmp/models/tiny_npu_check.onnx --clobber
