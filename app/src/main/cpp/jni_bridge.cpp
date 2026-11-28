@@ -1,0 +1,158 @@
+// JNI bridge for com.example.stemdj.NativeBridge
+#include <android/log.h>
+#include <jni.h>
+#include <omp.h>
+
+#include <atomic>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "AudioPlayer.h"
+#include "DemucsBackend.h"
+#include "Separator.h"
+
+using namespace stemdj;
+
+namespace {
+
+struct Native {
+    AudioPlayer player;
+    std::mutex controlMutex;  // serialises loadTrack/collectGarbage (SPSC consumer side)
+    std::mutex sepMutex;      // one separation at a time
+    std::unique_ptr<DemucsBackend> backend;
+    std::atomic<bool> cancel{false};
+};
+
+Native* N(jlong h) { return reinterpret_cast<Native*>(h); }
+
+std::string str(JNIEnv* env, jstring s) {
+    if (!s) return {};
+    const char* c = env->GetStringUTFChars(s, nullptr);
+    std::string r(c);
+    env->ReleaseStringUTFChars(s, c);
+    return r;
+}
+
+jstring jstr(JNIEnv* env, const std::string& s) { return s.empty() ? nullptr : env->NewStringUTF(s.c_str()); }
+
+}  // namespace
+
+#define FN(ret, name) extern "C" JNIEXPORT ret JNICALL Java_com_example_stemdj_NativeBridge_##name
+
+FN(jlong, create)(JNIEnv*, jobject) { return reinterpret_cast<jlong>(new Native()); }
+
+FN(void, destroy)(JNIEnv*, jobject, jlong h) {
+    Native* n = N(h);
+    n->cancel = true;
+    {   // wait for a running separation to notice the cancel flag
+        std::lock_guard<std::mutex> g(n->sepMutex);
+    }
+    n->player.stop();
+    delete n;
+}
+
+FN(jboolean, start)(JNIEnv*, jobject, jlong h) { return N(h)->player.start(); }
+FN(void, stop)(JNIEnv*, jobject, jlong h) { N(h)->player.stop(); }
+
+// ------------------------------------------------------------------ separation
+
+FN(jboolean, loadModel)(JNIEnv* env, jobject, jlong h, jstring path) {
+    Native* n = N(h);
+    std::lock_guard<std::mutex> g(n->sepMutex);
+    if (n->backend && n->backend->isLoaded()) return JNI_TRUE;
+    auto b = std::make_unique<DemucsBackend>();
+    if (!b->load(str(env, path))) return JNI_FALSE;
+    n->backend = std::move(b);
+    return JNI_TRUE;
+}
+
+// Blocking: call from a background thread. Returns null on success, else error text.
+FN(jstring, separate)(JNIEnv* env, jobject, jlong h, jstring inWav, jstring outDir, jobject listener) {
+    Native* n = N(h);
+    std::lock_guard<std::mutex> g(n->sepMutex);
+    if (!n->backend || !n->backend->isLoaded()) return env->NewStringUTF("model not loaded");
+    n->cancel = false;
+    // Leave two cores free so the audio thread and UI never starve while a
+    // song separates in the background during a set.
+    const int cores = static_cast<int>(std::thread::hardware_concurrency());
+    omp_set_num_threads(cores > 3 ? cores - 2 : 1);
+
+    jmethodID onProgress = nullptr;
+    if (listener) onProgress = env->GetMethodID(env->GetObjectClass(listener), "onProgress", "(F)V");
+    float lastSent = -1.0f;
+    auto progress = [&](float p) {
+        if (!onProgress || (p - lastSent < 0.002f && p < 1.0f)) return;  // throttle
+        lastSent = p;
+        env->CallVoidMethod(listener, onProgress, p);
+        if (env->ExceptionCheck()) env->ExceptionClear();
+    };
+
+    try {
+        std::string err = separateWavFile(*n->backend, str(env, inWav), str(env, outDir),
+                                          SeparateOptions{}, progress, &n->cancel);
+        return jstr(env, err);
+    } catch (const Cancelled&) {
+        return env->NewStringUTF("cancelled");
+    } catch (const std::bad_alloc&) {
+        return env->NewStringUTF("out of memory");
+    } catch (const std::exception& e) {
+        return env->NewStringUTF(e.what());
+    }
+}
+
+FN(void, cancelSeparation)(JNIEnv*, jobject, jlong h) { N(h)->cancel = true; }
+
+// ------------------------------------------------------------------ decks
+
+// Blocking file I/O: call from a background thread. Returns null on success.
+FN(jstring, loadStems)(JNIEnv* env, jobject, jlong h, jint deck, jobjectArray paths) {
+    Native* n = N(h);
+    const int count = env->GetArrayLength(paths);
+    std::vector<std::string> p(count);
+    for (int i = 0; i < count; ++i) {
+        auto js = static_cast<jstring>(env->GetObjectArrayElement(paths, i));
+        p[i] = str(env, js);
+        env->DeleteLocalRef(js);
+    }
+    std::string err;
+    std::unique_ptr<TrackData> track;
+    try {
+        track = loadStemFiles(p.data(), count, &err);
+    } catch (const std::bad_alloc&) {
+        return env->NewStringUTF("out of memory");
+    }
+    if (!track) return env->NewStringUTF(err.empty() ? "load failed" : err.c_str());
+    std::lock_guard<std::mutex> g(n->controlMutex);
+    n->player.engine()->deck(deck).loadTrack(std::move(track));
+    return nullptr;
+}
+
+FN(void, collectGarbage)(JNIEnv*, jobject, jlong h) {
+    Native* n = N(h);
+    std::lock_guard<std::mutex> g(n->controlMutex);
+    n->player.engine()->collectGarbage();
+}
+
+#define DECK(h, d) N(h)->player.engine()->deck(d)
+
+FN(void, setPlaying)(JNIEnv*, jobject, jlong h, jint d, jboolean v) { DECK(h, d).setPlaying(v); }
+FN(void, seek)(JNIEnv*, jobject, jlong h, jint d, jdouble s) { DECK(h, d).seekSeconds(s); }
+FN(void, setRate)(JNIEnv*, jobject, jlong h, jint d, jfloat r) { DECK(h, d).setRate(r); }
+FN(void, setDeckGain)(JNIEnv*, jobject, jlong h, jint d, jfloat g) { DECK(h, d).setGain(g); }
+FN(void, setStemGain)(JNIEnv*, jobject, jlong h, jint d, jint s, jfloat g) { DECK(h, d).setStemGain(s, g); }
+FN(void, setStemMute)(JNIEnv*, jobject, jlong h, jint d, jint s, jboolean m) { DECK(h, d).setStemMute(s, m); }
+FN(void, setStemSolo)(JNIEnv*, jobject, jlong h, jint d, jint s, jboolean v) { DECK(h, d).setStemSolo(s, v); }
+FN(void, setCrossfader)(JNIEnv*, jobject, jlong h, jfloat x) { N(h)->player.engine()->setCrossfader(x); }
+FN(void, setMasterGain)(JNIEnv*, jobject, jlong h, jfloat g) { N(h)->player.engine()->setMasterGain(g); }
+
+// out = [positionSec, durationSec, isPlaying(0/1), peak, isLoaded(0/1)]
+FN(void, getDeckState)(JNIEnv* env, jobject, jlong h, jint d, jfloatArray out) {
+    Deck& dk = DECK(h, d);
+    const jfloat v[5] = {static_cast<jfloat>(dk.positionSeconds()),
+                         static_cast<jfloat>(dk.durationSeconds()),
+                         dk.isPlaying() ? 1.0f : 0.0f, dk.peak(), dk.isLoaded() ? 1.0f : 0.0f};
+    env->SetFloatArrayRegion(out, 0, 5, v);
+}

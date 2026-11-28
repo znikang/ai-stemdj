@@ -1,0 +1,376 @@
+// Core tests. Build: see Tests/run_tests.sh
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <filesystem>
+#include <random>
+#include <thread>
+#include <vector>
+
+#include "Resampler.h"
+#include "Separator.h"
+#include "StemEngine.h"
+#include "WavIO.h"
+
+using namespace stemdj;
+
+static int g_failed = 0;
+#define CHECK(cond)                                                         \
+    do {                                                                    \
+        if (!(cond)) {                                                      \
+            std::printf("  FAIL %s:%d  %s\n", __FILE__, __LINE__, #cond);   \
+            ++g_failed;                                                     \
+        }                                                                   \
+    } while (0)
+
+static constexpr double kPi = 3.14159265358979323846;
+
+// Track where stem s is a sine at a distinct frequency, amplitude 0.25.
+static std::unique_ptr<TrackData> makeSineTrack(double sr, double seconds) {
+    auto t = std::make_unique<TrackData>();
+    t->sampleRate = sr;
+    t->length = static_cast<int64_t>(sr * seconds);
+    t->numStems = 4;
+    const double freqs[4] = {110, 220, 440, 880};
+    for (int s = 0; s < 4; ++s) {
+        t->pcm[s].resize(t->length * 2);
+        for (int64_t i = 0; i < t->length; ++i) {
+            int16_t v = static_cast<int16_t>(0.25 * 32767 * std::sin(2 * kPi * freqs[s] * i / sr));
+            t->pcm[s][2 * i] = v;
+            t->pcm[s][2 * i + 1] = v;
+        }
+    }
+    return t;
+}
+
+static double rms(const std::vector<float>& v, size_t from = 0) {
+    double a = 0;
+    for (size_t i = from; i < v.size(); ++i) a += v[i] * v[i];
+    return std::sqrt(a / std::max<size_t>(1, v.size() - from));
+}
+
+// Hann-windowed correlation: amplitude of frequency f in x[from:].
+// The window suppresses leakage from the other test tones.
+static double toneAmp(const std::vector<float>& x, double f, double sr, size_t from) {
+    double re = 0, im = 0, wsum = 0;
+    const double n = static_cast<double>(x.size() - from);
+    for (size_t i = from; i < x.size(); ++i) {
+        const double w = 0.5 - 0.5 * std::cos(2 * kPi * (i - from) / (n - 1));
+        re += w * x[i] * std::cos(2 * kPi * f * i / sr);
+        im += w * x[i] * std::sin(2 * kPi * f * i / sr);
+        wsum += w;
+    }
+    return 2 * std::sqrt(re * re + im * im) / wsum;
+}
+
+static void renderSeconds(StemEngine& e, double sr, double sec, std::vector<float>& L,
+                          std::vector<float>& R) {
+    const int n = static_cast<int>(sr * sec);
+    L.assign(n, 0);
+    R.assign(n, 0);
+    for (int done = 0; done < n;) {
+        int b = std::min(192, n - done);  // odd-ish block size like real devices
+        e.render(L.data() + done, R.data() + done, b);
+        done += b;
+    }
+}
+
+static void testEngineBasics() {
+    std::puts("engine basics");
+    const double sr = 48000;
+    StemEngine e(sr);
+    e.setCrossfader(0.0f);  // deck A only
+    e.setMasterGain(1.0f);
+    std::vector<float> L, R;
+
+    renderSeconds(e, sr, 0.1, L, R);
+    CHECK(rms(L) == 0.0);  // nothing loaded
+
+    e.deck(0).loadTrack(makeSineTrack(44100, 3.0));
+    renderSeconds(e, sr, 0.05, L, R);  // pick up track
+    CHECK(e.deck(0).isLoaded());
+    CHECK(std::fabs(e.deck(0).durationSeconds() - 3.0) < 1e-6);
+    CHECK(rms(L) == 0.0);  // loaded but paused
+
+    e.deck(0).setPlaying(true);
+    renderSeconds(e, sr, 0.5, L, R);
+    const size_t settle = static_cast<size_t>(sr * 0.05);
+    for (double f : {110.0, 220.0, 440.0, 880.0}) CHECK(std::fabs(toneAmp(L, f, sr, settle) - 0.25) < 0.01);
+
+    // Mute vocals (880 Hz) and drums (110 Hz).
+    e.deck(0).setStemMute(kVocals, true);
+    e.deck(0).setStemMute(kDrums, true);
+    renderSeconds(e, sr, 0.5, L, R);
+    CHECK(toneAmp(L, 880, sr, settle) < 0.002);
+    CHECK(toneAmp(L, 110, sr, settle) < 0.002);
+    CHECK(std::fabs(toneAmp(L, 220, sr, settle) - 0.25) < 0.01);
+
+    // Solo bass overrides everything else.
+    e.deck(0).setStemMute(kVocals, false);
+    e.deck(0).setStemMute(kDrums, false);
+    e.deck(0).setStemSolo(kBass, true);
+    renderSeconds(e, sr, 0.5, L, R);
+    CHECK(std::fabs(toneAmp(L, 220, sr, settle) - 0.25) < 0.01);
+    CHECK(toneAmp(L, 440, sr, settle) < 0.002);
+    e.deck(0).setStemSolo(kBass, false);
+
+    // Stem gain.
+    e.deck(0).setStemGain(kOther, 0.5f);
+    renderSeconds(e, sr, 0.5, L, R);
+    CHECK(std::fabs(toneAmp(L, 440, sr, settle) - 0.125) < 0.01);
+
+    // Crossfader fully to B -> deck A silent.
+    e.setCrossfader(1.0f);
+    renderSeconds(e, sr, 0.2, L, R);
+    CHECK(rms(L, settle) < 1e-4);
+    e.setCrossfader(0.0f);
+
+    // Position advances at real time (44.1k track on 48k output).
+    e.deck(0).seekSeconds(1.0);
+    renderSeconds(e, sr, 0.5, L, R);
+    CHECK(std::fabs(e.deck(0).positionSeconds() - 1.5) < 0.01);
+
+    // Rate 2x.
+    e.deck(0).setRate(2.0f);
+    const double before = e.deck(0).positionSeconds();
+    renderSeconds(e, sr, 0.25, L, R);
+    CHECK(std::fabs(e.deck(0).positionSeconds() - before - 0.5) < 0.01);
+    e.deck(0).setRate(1.0f);
+
+    // Runs off the end -> stops by itself.
+    e.deck(0).seekSeconds(2.9);
+    renderSeconds(e, sr, 0.3, L, R);
+    CHECK(!e.deck(0).isPlaying());
+    CHECK(rms(L, L.size() - 1000) < 1e-6);
+}
+
+static void testNoClicks() {
+    std::puts("no clicks on pause / mute");
+    const double sr = 48000;
+    StemEngine e(sr);
+    e.setCrossfader(0.0f);
+    e.setMasterGain(1.0f);
+    e.deck(0).loadTrack(makeSineTrack(48000, 2.0));
+    std::vector<float> L, R;
+    renderSeconds(e, sr, 0.01, L, R);
+    e.deck(0).setPlaying(true);
+    renderSeconds(e, sr, 0.2, L, R);
+
+    std::vector<float> all;
+    auto grab = [&](double s) {
+        renderSeconds(e, sr, s, L, R);
+        all.insert(all.end(), L.begin(), L.end());
+    };
+    grab(0.1);
+    e.deck(0).setStemMute(kVocals, true);  // abrupt mute request
+    grab(0.1);
+    e.deck(0).setPlaying(false);  // abrupt pause
+    grab(0.1);
+    float maxJump = 0;
+    for (size_t i = 1; i < all.size(); ++i) maxJump = std::max(maxJump, std::fabs(all[i] - all[i - 1]));
+    // Sum of sines' max slope per sample is ~0.13; a hard cut would be up to ~1.0.
+    CHECK(maxJump < 0.2f);
+    CHECK(rms(L, L.size() / 2) == 0.0);  // fully silent after fade
+}
+
+// ---------------------------------------------------------------- separation
+
+// Mock "model": stem s = input * (s+1)/10. Exactly linear, so crossfading
+// identical overlapping outputs must reproduce the signal perfectly.
+struct MockBackend : SeparatorBackend {
+    int calls = 0;
+    int64_t maxLen = 0;
+    int numStems() const override { return 4; }
+    void process(const float* L, const float* R, int64_t n, float* out,
+                 const std::function<void(float)>& progress) override {
+        ++calls;
+        maxLen = std::max(maxLen, n);
+        for (int s = 0; s < 4; ++s) {
+            const float g = (s + 1) / 10.0f;
+            for (int64_t i = 0; i < n; ++i) {
+                out[(s * 2 + 0) * n + i] = L[i] * g;
+                out[(s * 2 + 1) * n + i] = R[i] * g;
+            }
+            progress((s + 1) / 4.0f);
+        }
+    }
+};
+
+static void testChunkedSeparation() {
+    std::puts("chunked separation");
+    const int64_t n = static_cast<int64_t>(44100 * 3.7);
+    std::vector<float> L(n), R(n);
+    std::mt19937 rng(1);
+    std::uniform_real_distribution<float> d(-0.9f, 0.9f);
+    for (int64_t i = 0; i < n; ++i) { L[i] = d(rng); R[i] = d(rng); }
+
+    MockBackend mock;
+    SeparateOptions opt{1.0, 0.25};
+    float lastP = -1;
+    bool monotonic = true;
+    auto t = separate(mock, L.data(), R.data(), n, opt,
+                      [&](float p) { monotonic &= p >= lastP; lastP = p; }, nullptr);
+    CHECK(t != nullptr);
+    CHECK(t->length == n);
+    CHECK(mock.calls == 4);  // windows start at 0,1,2,3 s; only the 4th reaches the end
+    CHECK(mock.maxLen <= static_cast<int64_t>(44100 * 1.25) + 1);
+    CHECK(monotonic);
+    CHECK(lastP == 1.0f);
+    int maxErr = 0;
+    for (int s = 0; s < 4; ++s)
+        for (int64_t i = 0; i < n; ++i) {
+            const int expL = static_cast<int>(std::lrint(L[i] * (s + 1) / 10.0f * 32767));
+            const int expR = static_cast<int>(std::lrint(R[i] * (s + 1) / 10.0f * 32767));
+            maxErr = std::max(maxErr, std::abs(t->pcm[s][2 * i] - expL));
+            maxErr = std::max(maxErr, std::abs(t->pcm[s][2 * i + 1] - expR));
+        }
+    CHECK(maxErr <= 1);  // only rounding
+
+    // Short input (shorter than one window).
+    MockBackend m2;
+    auto t2 = separate(m2, L.data(), R.data(), 1000, opt, nullptr, nullptr);
+    CHECK(t2 && t2->length == 1000 && m2.calls == 1);
+
+    // Cancellation from another thread mid-way.
+    std::atomic<bool> cancel{false};
+    MockBackend m3;
+    bool threw = false;
+    try {
+        separate(m3, L.data(), R.data(), n, opt, [&](float p) { if (p > 0.4f) cancel = true; }, &cancel);
+    } catch (const Cancelled&) {
+        threw = true;
+    }
+    CHECK(threw);
+    CHECK(m3.calls < 4);
+}
+
+static void testResampler() {
+    std::puts("resampler");
+    const double inSr = 48000, outSr = 44100;
+    std::vector<float> x(48000);
+    for (size_t i = 0; i < x.size(); ++i) x[i] = 0.5f * std::sin(2 * kPi * 1000 * i / inSr);
+    auto y = resample(x.data(), x.size(), inSr, outSr);
+    CHECK(std::llabs(static_cast<long long>(y.size()) - 44100) <= 1);
+    std::vector<float> mid(y.begin() + 1000, y.end() - 1000);
+    CHECK(std::fabs(toneAmp(mid, 1000, outSr, 0) - 0.5) < 0.005);
+
+    // A tone above the new Nyquist (23 kHz) must be removed, not aliased.
+    for (size_t i = 0; i < x.size(); ++i) x[i] = 0.5f * std::sin(2 * kPi * 23000 * i / inSr);
+    y = resample(x.data(), x.size(), inSr, outSr);
+    std::vector<float> mid2(y.begin() + 1000, y.end() - 1000);
+    CHECK(rms(mid2) < 0.01);
+}
+
+static void testWavAndPipeline() {
+    std::puts("wav io + file pipeline");
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "stemdj_test";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+
+    // Round trip int16 stereo.
+    std::vector<int16_t> pcm(2000);
+    for (size_t i = 0; i < pcm.size(); ++i) pcm[i] = static_cast<int16_t>((i * 37) % 65536 - 32768);
+    CHECK(writeWav16Stereo((dir / "a.wav").string(), pcm.data(), 1000, 44100));
+    std::vector<int16_t> back;
+    int64_t frames = 0;
+    double sr = 0;
+    CHECK(readWavAsInt16Stereo((dir / "a.wav").string(), back, frames, sr));
+    CHECK(frames == 1000 && sr == 44100 && back == pcm);
+    AudioBuffer buf;
+    CHECK(readWav((dir / "a.wav").string(), buf));
+    CHECK(buf.channels.size() == 2 && buf.frames() == 1000);
+    CHECK(std::fabs(buf.channels[1][0] - pcm[1] / 32768.0f) < 1e-6);
+
+    // Mono 48 kHz input -> separateWavFile -> 4 stereo 44.1k stems -> loadStemFiles.
+    // Write a mono 16-bit WAV by hand (our writer is stereo-only).
+    {
+        const int n = 48000 * 2;
+        std::vector<int16_t> mono(n);
+        for (int i = 0; i < n; ++i) mono[i] = static_cast<int16_t>(10000 * std::sin(2 * kPi * 440 * i / 48000.0));
+        FILE* f = std::fopen((dir / "mono.wav").string().c_str(), "wb");
+        auto w32 = [&](uint32_t v) { std::fwrite(&v, 4, 1, f); };
+        auto w16 = [&](uint16_t v) { std::fwrite(&v, 2, 1, f); };
+        std::fwrite("RIFF", 1, 4, f); w32(36 + n * 2); std::fwrite("WAVEfmt ", 1, 8, f);
+        w32(16); w16(1); w16(1); w32(48000); w32(96000); w16(2); w16(16);
+        std::fwrite("LIST", 1, 4, f); w32(4); std::fwrite("INFO", 1, 4, f);  // junk chunk to skip
+        std::fwrite("data", 1, 4, f); w32(n * 2);
+        std::fwrite(mono.data(), 2, n, f);
+        std::fclose(f);
+    }
+    MockBackend mock;
+    std::string err = separateWavFile(mock, (dir / "mono.wav").string(), dir.string(),
+                                      SeparateOptions{0.5, 0.1}, nullptr, nullptr);
+    CHECK(err.empty());
+    std::string paths[4];
+    for (int s = 0; s < 4; ++s) {
+        paths[s] = (dir / (std::string(kStemNames[s]) + ".wav")).string();
+        CHECK(fs::exists(paths[s]));
+        CHECK(!fs::exists(paths[s] + ".tmp"));
+    }
+    auto track = loadStemFiles(paths, 4, &err);
+    CHECK(track != nullptr);
+    if (track) {
+        CHECK(track->sampleRate == 44100);
+        CHECK(std::llabs(track->length - 88200) <= 1);
+        // vocals stem = 0.4 * input; check level of the 440 Hz tone (L channel).
+        std::vector<float> v(track->length);
+        for (int64_t i = 0; i < track->length; ++i) v[i] = track->pcm[3][2 * i] / 32768.0f;
+        CHECK(std::fabs(toneAmp(v, 440, 44100, 2000) - 0.4 * 10000 / 32768.0) < 0.003);
+    }
+    std::string bad = "/nonexistent/x.wav";
+    CHECK(loadStemFiles(&bad, 1, &err) == nullptr && !err.empty());
+    fs::remove_all(dir);
+}
+
+// Hammers the lock-free handoff: audio thread renders non-stop while the
+// control thread loads tracks, flips params and collects garbage.
+// Run under -fsanitize=thread to catch races, -fsanitize=address for leaks.
+static void testThreadStress() {
+    std::puts("thread stress");
+    StemEngine e(48000);
+    std::atomic<bool> stop{false};
+    std::atomic<long> blocks{0};
+    std::thread audio([&] {
+        std::vector<float> L(256), R(256);
+        while (!stop) {
+            e.render(L.data(), R.data(), 256);
+            ++blocks;
+        }
+    });
+    std::mt19937 rng(7);
+    for (int i = 0; i < 300; ++i) {
+        const int d = i % 2;
+        if (i % 3 == 0) e.deck(d).loadTrack(makeSineTrack(44100, 0.05 + (rng() % 10) * 0.01));
+        e.deck(d).setPlaying(rng() % 2);
+        e.deck(d).setStemMute(rng() % 4, rng() % 2);
+        e.deck(d).setStemSolo(rng() % 4, rng() % 2);
+        e.deck(d).setStemGain(rng() % 4, (rng() % 100) / 50.0f);
+        e.deck(d).seekSeconds((rng() % 100) / 1000.0);
+        e.deck(d).setRate(0.5f + (rng() % 100) / 100.0f);
+        e.setCrossfader((rng() % 100) / 100.0f);
+        (void)e.deck(d).positionSeconds();
+        (void)e.deck(d).peak();
+        e.collectGarbage();
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
+    stop = true;
+    audio.join();
+    e.collectGarbage();
+    CHECK(blocks > 100);
+}
+
+int main() {
+    testEngineBasics();
+    testNoClicks();
+    testChunkedSeparation();
+    testResampler();
+    testWavAndPipeline();
+    testThreadStress();
+    if (g_failed) {
+        std::printf("\n%d check(s) FAILED\n", g_failed);
+        return 1;
+    }
+    std::puts("\nALL TESTS PASSED");
+    return 0;
+}

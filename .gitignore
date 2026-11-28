@@ -1,0 +1,10 @@
+.gradle/
+build/
+local.properties
+.idea/
+*.iml
+.cxx/
+.externalNativeBuild/
+Tests/build/
+# the model is ~81 MB: download it, don't commit it
+app/src/main/assets/*.bin

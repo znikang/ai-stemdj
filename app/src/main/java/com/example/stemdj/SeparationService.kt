@@ -1,0 +1,215 @@
+package com.example.stemdj
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.net.Uri
+import android.os.Build
+import android.os.IBinder
+import android.os.PowerManager
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import java.io.File
+import java.util.concurrent.CancellationException
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+
+sealed interface SepState {
+    data class Running(val stage: String, val progress: Float) : SepState
+    data object Done : SepState
+    data class Failed(val message: String) : SepState
+}
+
+/** Separation progress per track key, observed by the UI. */
+object SeparationStatus {
+    private val _states = MutableStateFlow<Map<String, SepState>>(emptyMap())
+    val states: StateFlow<Map<String, SepState>> = _states
+    fun set(key: String, s: SepState) = _states.update { it + (key to s) }
+}
+
+/**
+ * Runs separation as a foreground service so it keeps going when the user
+ * leaves the app (otherwise Android kills it within minutes). Jobs run one
+ * at a time in the order they were queued.
+ */
+class SeparationService : Service() {
+
+    private data class Job(val uri: Uri, val key: String, val title: String)
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val queue = Channel<Job>(Channel.UNLIMITED)
+    private val cancelRequested = AtomicBoolean(false)
+    @Volatile private var lastStartId = 0
+    private val pending = AtomicInteger(0)  // touched by main + worker threads
+    private var lastNotifiedPct = -1
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        createChannel()
+        scope.launch { for (job in queue) runJob(job) }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        lastStartId = startId
+        if (intent?.action == ACTION_CANCEL) {
+            cancelRequested.set(true)
+            NativeBridge.cancelSeparation(StemDJApp.instance.native)
+            if (pending.get() == 0) stopSelf(startId)
+            return START_NOT_STICKY
+        }
+        // Must call startForeground promptly after startForegroundService().
+        goForeground(buildNotification("準備中…", 0f))
+        val uri = intent?.data
+        val key = intent?.getStringExtra(EXTRA_KEY)
+        if (uri == null || key == null) {
+            if (pending.get() == 0) stopSelf(startId)
+            return START_NOT_STICKY
+        }
+        pending.incrementAndGet()
+        SeparationStatus.set(key, SepState.Running("排隊中", 0f))
+        queue.trySend(Job(uri, key, intent.getStringExtra(EXTRA_TITLE) ?: ""))
+        return START_NOT_STICKY
+    }
+
+    private fun runJob(job: Job) {
+        val app = StemDJApp.instance
+        val repo = app.repo
+        cancelRequested.set(false)
+        lastNotifiedPct = -1
+        val wakeLock = (getSystemService(POWER_SERVICE) as PowerManager)
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "StemDJ:separation")
+        wakeLock.acquire(60 * 60 * 1000L) // safety timeout: 1 h
+        val inputWav = File(cacheDir, "${job.key}-input.wav")
+
+        fun report(stage: String, p: Float) {
+            SeparationStatus.set(job.key, SepState.Running(stage, p))
+            val pct = (p * 100).toInt()
+            if (pct != lastNotifiedPct) { // notifications are rate-limited by the system
+                lastNotifiedPct = pct
+                getSystemService(NotificationManager::class.java)
+                    .notify(NOTIFICATION_ID, buildNotification("${job.title}：$stage $pct%", p))
+            }
+        }
+
+        try {
+            report("載入模型", 0f)
+            val model = repo.ensureModel()
+            if (!NativeBridge.loadModel(app.native, model.path)) error("模型載入失敗")
+
+            AudioDecoder.decodeToWav(this, job.uri, inputWav, { cancelRequested.get() }) { p ->
+                report("解碼", 0.05f * p)
+            }
+            if (cancelRequested.get()) throw CancellationException()
+
+            val outDir = repo.stemDir(job.key).apply { mkdirs() }
+            val err = NativeBridge.separate(app.native, inputWav.path, outDir.path, ProgressListener { p ->
+                report("分軌中", 0.05f + 0.95f * p)
+            })
+            when (err) {
+                null -> SeparationStatus.set(job.key, SepState.Done)
+                "cancelled" -> SeparationStatus.set(job.key, SepState.Failed("已取消"))
+                else -> SeparationStatus.set(job.key, SepState.Failed(err))
+            }
+        } catch (e: CancellationException) {
+            SeparationStatus.set(job.key, SepState.Failed("已取消"))
+        } catch (e: Exception) {
+            SeparationStatus.set(job.key, SepState.Failed(e.message ?: e.javaClass.simpleName))
+        } finally {
+            inputWav.delete()
+            if (wakeLock.isHeld) wakeLock.release()
+            if (pending.decrementAndGet() <= 0) {
+                ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+                stopSelf(lastStartId) // no-op if a newer job arrived meanwhile
+            }
+        }
+    }
+
+    // Android 15+: mediaProcessing services get a time budget (6 h/day).
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        cancelRequested.set(true)
+        NativeBridge.cancelSeparation(StemDJApp.instance.native)
+        stopSelf()
+    }
+
+    override fun onDestroy() {
+        cancelRequested.set(true)
+        NativeBridge.cancelSeparation(StemDJApp.instance.native)
+        queue.close()
+        scope.cancel()
+        super.onDestroy()
+    }
+
+    private fun goForeground(n: Notification) {
+        val type = when {
+            Build.VERSION.SDK_INT >= 35 -> ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING
+            Build.VERSION.SDK_INT >= 29 -> ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            else -> 0
+        }
+        ServiceCompat.startForeground(this, NOTIFICATION_ID, n, type)
+    }
+
+    private fun createChannel() {
+        val ch = NotificationChannel(CHANNEL_ID, "分軌進度", NotificationManager.IMPORTANCE_LOW)
+        getSystemService(NotificationManager::class.java).createNotificationChannel(ch)
+    }
+
+    private fun buildNotification(text: String, progress: Float): Notification {
+        val cancel = PendingIntent.getService(
+            this, 1,
+            Intent(this, SeparationService::class.java).setAction(ACTION_CANCEL),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val open = PendingIntent.getActivity(
+            this, 0, Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.stat_sys_download)
+            .setContentTitle("StemDJ 分軌")
+            .setContentText(text)
+            .setProgress(100, (progress * 100).toInt(), false)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setContentIntent(open)
+            .addAction(0, "取消", cancel)
+            .build()
+    }
+
+    companion object {
+        private const val CHANNEL_ID = "separation"
+        private const val NOTIFICATION_ID = 42
+        private const val ACTION_CANCEL = "com.example.stemdj.CANCEL"
+        private const val EXTRA_KEY = "key"
+        private const val EXTRA_TITLE = "title"
+
+        fun enqueue(context: Context, uri: Uri, key: String, title: String) {
+            val i = Intent(context, SeparationService::class.java)
+                .setData(uri)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                .putExtra(EXTRA_KEY, key)
+                .putExtra(EXTRA_TITLE, title)
+            ContextCompat.startForegroundService(context, i)
+        }
+
+        fun cancelCurrent(context: Context) {
+            context.startService(Intent(context, SeparationService::class.java).setAction(ACTION_CANCEL))
+        }
+    }
+}

@@ -1,0 +1,159 @@
+package com.example.stemdj
+
+import android.app.Application
+import android.net.Uri
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+
+enum class DeckStatus { Empty, Separating, Loading, Ready, Error }
+
+data class DeckUi(
+    val title: String = "",
+    val key: String? = null,
+    val status: DeckStatus = DeckStatus.Empty,
+    val stage: String = "",
+    val progress: Float = 0f,
+    val error: String? = null,
+    val position: Float = 0f,
+    val duration: Float = 0f,
+    val playing: Boolean = false,
+    val peak: Float = 0f,
+    val muted: List<Boolean> = List(4) { false },
+    val solo: List<Boolean> = List(4) { false },
+    val volume: Float = 1f,
+    val tempo: Float = 1f,
+)
+
+data class DjUiState(
+    val decks: List<DeckUi> = List(2) { DeckUi() },
+    val crossfader: Float = 0.5f,
+)
+
+class DjViewModel(app: Application) : AndroidViewModel(app) {
+
+    private val h = (app as StemDJApp).native
+    private val repo = (app as StemDJApp).repo
+    private val _state = MutableStateFlow(DjUiState())
+    val state: StateFlow<DjUiState> = _state
+
+    init {
+        // Poll playback state ~30x/s. Cheap: one JNI call per deck.
+        viewModelScope.launch {
+            val buf = FloatArray(5)
+            var tick = 0
+            while (isActive) {
+                for (d in 0..1) {
+                    NativeBridge.getDeckState(h, d, buf)
+                    updateDeck(d) { it.copy(position = buf[0], duration = buf[1], playing = buf[2] > 0.5f, peak = buf[3]) }
+                }
+                if (++tick % 30 == 0) NativeBridge.collectGarbage(h)
+                delay(33)
+            }
+        }
+        // React to separation progress for whatever track each deck is waiting on.
+        viewModelScope.launch {
+            SeparationStatus.states.collect { states ->
+                for (d in 0..1) {
+                    val deck = _state.value.decks[d]
+                    if (deck.status != DeckStatus.Separating) continue
+                    val key = deck.key ?: continue
+                    when (val s = states[key]) {
+                        is SepState.Running -> updateDeck(d) { it.copy(stage = s.stage, progress = s.progress) }
+                        SepState.Done -> loadDeck(d, key)
+                        is SepState.Failed -> updateDeck(d) { it.copy(status = DeckStatus.Error, error = s.message) }
+                        null -> {}
+                    }
+                }
+            }
+        }
+    }
+
+    fun importTrack(deck: Int, uri: Uri) {
+        NativeBridge.setPlaying(h, deck, false)
+        updateDeck(deck) { DeckUi(status = DeckStatus.Loading, stage = "讀取檔案") }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val key = repo.keyFor(uri)
+                val title = repo.displayName(uri)
+                updateDeck(deck) { it.copy(title = title, key = key) }
+                if (repo.isSeparated(key)) {
+                    loadDeck(deck, key) // cached: instant
+                } else {
+                    updateDeck(deck) { it.copy(status = DeckStatus.Separating, stage = "排隊中", progress = 0f) }
+                    SeparationService.enqueue(getApplication(), uri, key, title)
+                }
+            } catch (e: Exception) {
+                updateDeck(deck) { it.copy(status = DeckStatus.Error, error = e.message ?: "無法讀取檔案") }
+            }
+        }
+    }
+
+    fun cancelSeparation() = SeparationService.cancelCurrent(getApplication())
+
+    private fun loadDeck(deck: Int, key: String) {
+        updateDeck(deck) { it.copy(status = DeckStatus.Loading, stage = "載入 stems") }
+        viewModelScope.launch(Dispatchers.IO) {
+            val paths = repo.stemFiles(key).map { it.path }.toTypedArray()
+            val err = NativeBridge.loadStems(h, deck, paths)
+            if (_state.value.decks[deck].key != key) return@launch // user picked another song meanwhile
+            if (err == null) {
+                for (s in 0..3) {
+                    NativeBridge.setStemMute(h, deck, s, false)
+                    NativeBridge.setStemSolo(h, deck, s, false)
+                }
+                NativeBridge.setRate(h, deck, 1f)
+                updateDeck(deck) {
+                    it.copy(status = DeckStatus.Ready, muted = List(4) { false }, solo = List(4) { false }, tempo = 1f)
+                }
+            } else {
+                updateDeck(deck) { it.copy(status = DeckStatus.Error, error = err) }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- controls
+
+    fun togglePlay(deck: Int) = NativeBridge.setPlaying(h, deck, !_state.value.decks[deck].playing)
+
+    fun seek(deck: Int, fraction: Float) {
+        val d = _state.value.decks[deck]
+        NativeBridge.seek(h, deck, (fraction * d.duration).toDouble())
+    }
+
+    fun toggleMute(deck: Int, stem: Int) {
+        val m = !_state.value.decks[deck].muted[stem]
+        NativeBridge.setStemMute(h, deck, stem, m)
+        updateDeck(deck) { it.copy(muted = it.muted.toMutableList().also { l -> l[stem] = m }) }
+    }
+
+    fun toggleSolo(deck: Int, stem: Int) {
+        val v = !_state.value.decks[deck].solo[stem]
+        NativeBridge.setStemSolo(h, deck, stem, v)
+        updateDeck(deck) { it.copy(solo = it.solo.toMutableList().also { l -> l[stem] = v }) }
+    }
+
+    fun setVolume(deck: Int, v: Float) {
+        NativeBridge.setDeckGain(h, deck, v)
+        updateDeck(deck) { it.copy(volume = v) }
+    }
+
+    fun setTempo(deck: Int, t: Float) {
+        NativeBridge.setRate(h, deck, t)
+        updateDeck(deck) { it.copy(tempo = t) }
+    }
+
+    fun setCrossfader(x: Float) {
+        NativeBridge.setCrossfader(h, x)
+        _state.update { it.copy(crossfader = x) }
+    }
+
+    private inline fun updateDeck(i: Int, crossinline f: (DeckUi) -> DeckUi) =
+        _state.update { s -> s.copy(decks = s.decks.toMutableList().also { it[i] = f(it[i]) }) }
+}

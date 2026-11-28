@@ -1,0 +1,204 @@
+package com.example.stemdj
+
+import android.Manifest
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import java.util.Locale
+
+class MainActivity : ComponentActivity() {
+
+    private val native get() = (application as StemDJApp).native
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        if (Build.VERSION.SDK_INT >= 33) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 0)
+        }
+        setContent {
+            MaterialTheme(colorScheme = darkColorScheme()) { DjScreen() }
+        }
+    }
+
+    // MVP: audio runs while the app is visible. Background playback would need
+    // its own foreground service (type mediaPlayback).
+    override fun onStart() {
+        super.onStart()
+        NativeBridge.start(native)
+    }
+
+    override fun onStop() {
+        NativeBridge.stop(native)
+        super.onStop()
+    }
+}
+
+private val STEM_LABELS = listOf("鼓", "貝斯", "其他", "人聲")
+private val STEM_COLORS = listOf(Color(0xFFE5484D), Color(0xFF3E63DD), Color(0xFF30A46C), Color(0xFFF5A524))
+
+@Composable
+fun DjScreen(vm: DjViewModel = viewModel()) {
+    val state by vm.state.collectAsStateWithLifecycle()
+    val context = androidx.compose.ui.platform.LocalContext.current
+
+    val pickers = (0..1).map { deck ->
+        rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+            if (uri != null) {
+                // Keep read access so the service can decode after the picker closes.
+                runCatching {
+                    context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                vm.importTrack(deck, uri)
+            }
+        }
+    }
+
+    Scaffold { padding ->
+        Column(
+            Modifier.fillMaxSize().padding(padding).padding(12.dp).verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            state.decks.forEachIndexed { i, deck ->
+                DeckCard(i, deck, vm, onImport = { pickers[i].launch(arrayOf("audio/*")) })
+            }
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(12.dp)) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("A"); Text("Crossfader"); Text("B")
+                    }
+                    Slider(value = state.crossfader, onValueChange = vm::setCrossfader)
+                    TextButton(onClick = { vm.setCrossfader(0.5f) }, modifier = Modifier.align(Alignment.CenterHorizontally)) {
+                        Text("置中")
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DeckCard(index: Int, d: DeckUi, vm: DjViewModel, onImport: () -> Unit) {
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Deck ${if (index == 0) "A" else "B"}", style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    d.title.ifEmpty { "（未載入）" }, Modifier.weight(1f),
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                TextButton(onClick = onImport, enabled = d.status != DeckStatus.Separating) { Text("匯入") }
+            }
+
+            when (d.status) {
+                DeckStatus.Empty -> Text("匯入一首歌，會自動分成 鼓 / 貝斯 / 其他 / 人聲 四軌", style = MaterialTheme.typography.bodySmall)
+                DeckStatus.Separating -> {
+                    LinearProgressIndicator(progress = { d.progress }, modifier = Modifier.fillMaxWidth())
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("${d.stage} ${(d.progress * 100).toInt()}%", Modifier.weight(1f))
+                        TextButton(onClick = vm::cancelSeparation) { Text("取消") }
+                    }
+                    Text("可以離開 app，分軌會在背景繼續", style = MaterialTheme.typography.bodySmall)
+                }
+                DeckStatus.Loading -> {
+                    LinearProgressIndicator(Modifier.fillMaxWidth())
+                    Text(d.stage)
+                }
+                DeckStatus.Error -> Text("錯誤：${d.error}", color = MaterialTheme.colorScheme.error)
+                DeckStatus.Ready -> DeckControls(index, d, vm)
+            }
+        }
+    }
+}
+
+@Composable
+private fun DeckControls(i: Int, d: DeckUi, vm: DjViewModel) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Button(onClick = { vm.togglePlay(i) }) { Text(if (d.playing) "暫停" else "播放") }
+        Spacer(Modifier.width(12.dp))
+        Text("${fmt(d.position)} / ${fmt(d.duration)}", Modifier.weight(1f))
+        LinearProgressIndicator(progress = { d.peak.coerceIn(0f, 1f) }, modifier = Modifier.width(60.dp).height(6.dp))
+    }
+    Slider(
+        value = if (d.duration > 0) (d.position / d.duration).coerceIn(0f, 1f) else 0f,
+        onValueChange = { vm.seek(i, it) },
+    )
+
+    // Stem pads: tap to mute/unmute. Lit = audible.
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        for (s in 0..3) {
+            val on = !d.muted[s]
+            val mod = Modifier.weight(1f).height(56.dp)
+            if (on) {
+                Button(
+                    onClick = { vm.toggleMute(i, s) }, modifier = mod,
+                    colors = ButtonDefaults.buttonColors(containerColor = STEM_COLORS[s]),
+                ) { Text(STEM_LABELS[s]) }
+            } else {
+                OutlinedButton(onClick = { vm.toggleMute(i, s) }, modifier = mod) { Text(STEM_LABELS[s]) }
+            }
+        }
+    }
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        for (s in 0..3) {
+            FilterChip(
+                selected = d.solo[s], onClick = { vm.toggleSolo(i, s) },
+                label = { Text("Solo") }, modifier = Modifier.weight(1f),
+            )
+        }
+    }
+
+    Text("音量", style = MaterialTheme.typography.labelMedium)
+    Slider(value = d.volume, onValueChange = { vm.setVolume(i, it) }, valueRange = 0f..1f)
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(
+            "Tempo ${String.format(Locale.US, "%+.1f", (d.tempo - 1f) * 100)}%",
+            style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f),
+        )
+        TextButton(onClick = { vm.setTempo(i, 1f) }) { Text("歸零") }
+    }
+    Slider(value = d.tempo, onValueChange = { vm.setTempo(i, it) }, valueRange = 0.92f..1.08f)
+}
+
+private fun fmt(sec: Float): String {
+    val s = sec.toInt().coerceAtLeast(0)
+    return "%d:%02d".format(s / 60, s % 60)
+}

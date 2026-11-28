@@ -1,0 +1,2 @@
+Place ggml-model-htdemucs-4s-f16.bin (~81 MB) in this folder.
+Download: https://huggingface.co/datasets/Retrobear/demucs.cpp/tree/main

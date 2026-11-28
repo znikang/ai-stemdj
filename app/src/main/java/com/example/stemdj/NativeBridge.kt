@@ -1,0 +1,45 @@
+package com.example.stemdj
+
+/** Called from native code during separation, on the separating thread. */
+fun interface ProgressListener {
+    fun onProgress(progress: Float)
+}
+
+/** Thin JNI layer over the C++ engine. See app/src/main/cpp/jni_bridge.cpp. */
+object NativeBridge {
+    init {
+        System.loadLibrary("stemdj")
+    }
+
+    external fun create(): Long
+    external fun destroy(handle: Long)
+
+    /** Opens the Oboe output stream. */
+    external fun start(handle: Long): Boolean
+    external fun stop(handle: Long)
+
+    // --- separation (blocking calls: use a background thread) ---
+    external fun loadModel(handle: Long, modelPath: String): Boolean
+    /** @return null on success, otherwise an error message ("cancelled" if cancelled). */
+    external fun separate(handle: Long, inWav: String, outDir: String, listener: ProgressListener?): String?
+    external fun cancelSeparation(handle: Long)
+
+    // --- decks ---
+    /** Blocking file read. @return null on success, otherwise an error message. */
+    external fun loadStems(handle: Long, deck: Int, paths: Array<String>): String?
+    /** Frees tracks the audio thread has released. Call periodically. */
+    external fun collectGarbage(handle: Long)
+
+    external fun setPlaying(handle: Long, deck: Int, playing: Boolean)
+    external fun seek(handle: Long, deck: Int, seconds: Double)
+    external fun setRate(handle: Long, deck: Int, rate: Float)
+    external fun setDeckGain(handle: Long, deck: Int, gain: Float)
+    external fun setStemGain(handle: Long, deck: Int, stem: Int, gain: Float)
+    external fun setStemMute(handle: Long, deck: Int, stem: Int, muted: Boolean)
+    external fun setStemSolo(handle: Long, deck: Int, stem: Int, solo: Boolean)
+    external fun setCrossfader(handle: Long, x: Float)
+    external fun setMasterGain(handle: Long, gain: Float)
+
+    /** Fills out = [positionSec, durationSec, playing 0/1, peak, loaded 0/1]. */
+    external fun getDeckState(handle: Long, deck: Int, out: FloatArray)
+}

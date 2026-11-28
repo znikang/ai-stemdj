@@ -1,0 +1,77 @@
+package com.example.stemdj
+
+import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
+import java.io.File
+import java.io.FileNotFoundException
+import java.security.MessageDigest
+
+/**
+ * Where things live on disk:
+ *   files/models/<model>.bin          model copied out of the APK once
+ *   files/stems/<key>/{drums,bass,other,vocals}.wav   separation cache
+ *
+ * <key> is a hash of the file's first 256 KB + its size, so the same song
+ * picked again (even from another folder) is not separated twice.
+ */
+class StemRepository(private val context: Context) {
+
+    private val stemsRoot = File(context.filesDir, "stems")
+
+    fun keyFor(uri: Uri): String {
+        val md = MessageDigest.getInstance("SHA-1")
+        var total = 0L
+        context.contentResolver.openInputStream(uri)?.use { input ->
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                if (total < HASH_PREFIX_BYTES) md.update(buf, 0, minOf(n.toLong(), HASH_PREFIX_BYTES - total).toInt())
+                total += n
+                if (total >= HASH_PREFIX_BYTES) break
+            }
+        } ?: throw FileNotFoundException(uri.toString())
+        md.update((sizeOf(uri) ?: total).toString().toByteArray())
+        return md.digest().joinToString("") { "%02x".format(it) }.take(24)
+    }
+
+    fun displayName(uri: Uri): String =
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+            ?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
+            ?: uri.lastPathSegment ?: "track"
+
+    private fun sizeOf(uri: Uri): Long? =
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)
+            ?.use { c -> if (c.moveToFirst() && !c.isNull(0)) c.getLong(0) else null }
+
+    fun stemDir(key: String) = File(stemsRoot, key)
+
+    fun stemFiles(key: String): List<File> = STEM_NAMES.map { File(stemDir(key), "$it.wav") }
+
+    fun isSeparated(key: String) = stemFiles(key).all { it.isFile && it.length() > 44 }
+
+    /** Copies the model out of assets on first use. Blocking. */
+    fun ensureModel(): File {
+        val dir = File(context.filesDir, "models").apply { mkdirs() }
+        val target = File(dir, MODEL_ASSET)
+        val expected = try {
+            context.assets.openFd(MODEL_ASSET).use { it.length }
+        } catch (e: FileNotFoundException) {
+            throw IllegalStateException(
+                "找不到模型檔 $MODEL_ASSET，請放到 app/src/main/assets/ 後重新編譯"
+            )
+        }
+        if (target.isFile && target.length() == expected) return target
+        val tmp = File(dir, "$MODEL_ASSET.tmp")
+        context.assets.open(MODEL_ASSET).use { input -> tmp.outputStream().use { input.copyTo(it, 1 shl 20) } }
+        if (!tmp.renameTo(target)) throw IllegalStateException("無法寫入模型檔")
+        return target
+    }
+
+    companion object {
+        val STEM_NAMES = listOf("drums", "bass", "other", "vocals")
+        const val MODEL_ASSET = "ggml-model-htdemucs-4s-f16.bin"
+        private const val HASH_PREFIX_BYTES = 256L * 1024
+    }
+}
