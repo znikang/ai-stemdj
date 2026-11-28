@@ -106,7 +106,7 @@ def set_static(vi):
 
 parts = []
 for p, (lo, hi, ins, outs) in enumerate(part_io):
-    name = f"htdemucs.part{p}.onnx"
+    name = f"htdemucs.part{len(parts)}.onnx"  # consecutive names, skipped parts leave no gap
     path = os.path.join(out_dir, name)
     utils.extract_model(src, path, ins, outs, check_model=False)
     m = onnx.load(path)
@@ -118,6 +118,12 @@ for p, (lo, hi, ins, outs) in enumerate(part_io):
     for vi in list(m.graph.output):
         if vi.name in const_vals and vi.name not in graph_outputs:
             m.graph.output.remove(vi)
+    if len(m.graph.output) == 0:
+        # Only computes constants (e.g. positional embeddings), which are
+        # already baked into the parts that use them: nothing to run.
+        os.remove(path)
+        print(f"part {p}: nodes {lo}-{hi}: constant-only, skipped")
+        continue
     for vi in list(m.graph.input) + list(m.graph.output):
         if vi.name in shapes:
             set_static(vi)
