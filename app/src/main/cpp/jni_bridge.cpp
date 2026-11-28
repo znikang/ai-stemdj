@@ -2,7 +2,9 @@
 #include <android/log.h>
 #include <jni.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <chrono>
 #include <memory>
 #include <mutex>
@@ -30,6 +32,31 @@ struct Native {
 };
 
 Native* N(jlong h) { return reinterpret_cast<Native*>(h); }
+
+// Peak extra memory one parallel separation window needs (demucs buffers +
+// window I/O). Measured in CI (memory-profile job); keep a safety margin.
+constexpr long kMbPerWorker = 1200;
+
+long memAvailableMb() {
+    FILE* f = std::fopen("/proc/meminfo", "r");
+    if (!f) return -1;
+    char line[256];
+    long kb = -1;
+    while (std::fgets(line, sizeof line, f))
+        if (std::sscanf(line, "MemAvailable: %ld kB", &kb) == 1) break;
+    std::fclose(f);
+    return kb < 0 ? -1 : kb / 1024;
+}
+
+// Parallel windows limited by cores (leave 2 for audio/UI) *and* memory:
+// use at most half of what is currently available, so Android's low-memory
+// killer doesn't take the app down mid-separation.
+int pickThreads(int cores, long availMb) {
+    const int byCores = cores > 3 ? cores - 2 : 1;
+    if (availMb <= 0) return 1;
+    const long byMem = (availMb / 2) / kMbPerWorker;
+    return static_cast<int>(std::clamp<long>(byMem, 1, byCores));
+}
 
 std::string str(JNIEnv* env, jstring s) {
     if (!s) return {};
@@ -87,10 +114,12 @@ FN(jstring, separate)(JNIEnv* env, jobject, jlong h, jstring inWav, jstring outD
     // Run windows in parallel on all cores but two, so the audio thread and
     // UI never starve while a song separates during a set.
     const int cores = static_cast<int>(std::thread::hardware_concurrency());
+    const long availMb = memAvailableMb();
     SeparateOptions opt;
-    opt.threads = cores > 3 ? cores - 2 : 1;
-    n->backend->setIntraOpThreads(1);
-    LOGI("separate: start, %d cores, %d worker threads", cores, opt.threads);
+    opt.threads = pickThreads(cores, availMb);
+    // With a single window at a time, let Eigen use the spare cores instead.
+    n->backend->setIntraOpThreads(opt.threads > 1 ? 1 : (cores > 3 ? cores - 2 : 1));
+    LOGI("separate: start, %d cores, %ld MB available, %d worker threads", cores, availMb, opt.threads);
     const auto t0 = std::chrono::steady_clock::now();
 
     jmethodID onProgress = nullptr;

@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <sys/resource.h>
 #include <string>
 
 #include "DemucsBackend.h"
@@ -27,7 +28,9 @@ int main(int argc, char** argv) {
 
     // Short chunks so even a short clip exercises the chunk crossfade path.
     const int threads = argc > 4 ? std::atoi(argv[4]) : 1;
-    SeparateOptions opt{12.0, 2.0, threads, 6.0};
+    const double maxChunk = argc > 5 ? std::atof(argv[5]) : 12.0;
+    const double minChunk = argc > 6 ? std::atof(argv[6]) : 6.0;
+    SeparateOptions opt{maxChunk, 2.0, threads, minChunk};
     backend.setIntraOpThreads(threads > 1 ? 1 : 4);
     std::printf("threads: %d\n", threads);
     int lastDecile = -1;
@@ -48,7 +51,10 @@ int main(int argc, char** argv) {
         return 4;
     }
     const int64_t n = in.frames();
-    std::printf("separated %.1f s of audio in %.1f s (%.2fx realtime)\n", n / 44100.0, secs, (n / 44100.0) / secs);
+    rusage ru{};
+    getrusage(RUSAGE_SELF, &ru);
+    std::printf("separated %.1f s of audio in %.1f s (%.2fx realtime), threads=%d, peak RSS %.0f MB\n",
+                n / 44100.0, secs, (n / 44100.0) / secs, threads, ru.ru_maxrss / 1024.0);
 
     double eIn = 0, eRes = 0;
     std::vector<AudioBuffer> stems(4);

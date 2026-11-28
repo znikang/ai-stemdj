@@ -95,6 +95,38 @@ jobs:
           echo "=== 1 thread (old behaviour)"; ./separate_real /tmp/model.bin /tmp/in.wav /tmp/out1 1
           echo "=== $(nproc) threads";        ./separate_real /tmp/model.bin /tmp/in.wav /tmp/outN $(nproc)
 
+  # Peak memory and speed per number of parallel windows (no sanitizers),
+  # used to size the thread count on phones.
+  memory-profile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+      - name: Fetch demucs.cpp, model, ffmpeg
+        run: |
+          git clone https://github.com/sevagh/demucs.cpp /tmp/demucs
+          git -C /tmp/demucs checkout "$DEMUCS_COMMIT"
+          git -C /tmp/demucs submodule update --init vendor/eigen
+          curl -L --fail --retry 3 -o /tmp/model.bin "$MODEL_URL"
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+      - name: Make 80 s test clip
+        run: |
+          ffmpeg -loglevel error \
+            -f lavfi -i "sine=frequency=110:duration=80" \
+            -f lavfi -i "anoisesrc=duration=80:color=pink:amplitude=0.2" \
+            -filter_complex "[0][1]amix=inputs=2" -ar 44100 -ac 2 -c:a pcm_s16le /tmp/in.wav
+      - name: Build (-O3, like the app)
+        run: |
+          g++ -std=c++17 -O3 -DNDEBUG -w -fopenmp \
+            -I/tmp/demucs/src -I/tmp/demucs/vendor/eigen -ICore \
+            Tests/separate_real.cpp Core/*.cpp /tmp/demucs/src/*.cpp -o sep
+      - name: Profile 1 / 2 / 4 parallel windows (20 s windows, like a phone)
+        run: |
+          for t in 1 2 4; do
+            mkdir -p /tmp/o$t
+            ./sep /tmp/model.bin /tmp/in.wav /tmp/o$t $t 20 20 | grep -E "separated|OK"
+          done
+
   # Install the APK on an emulator, import an MP3, and capture what happens.
   emulator-test:
     needs: build
