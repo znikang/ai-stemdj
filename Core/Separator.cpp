@@ -1,7 +1,12 @@
 #include "Separator.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <exception>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 #include "Resampler.h"
@@ -22,11 +27,31 @@ std::unique_ptr<TrackData> separate(SeparatorBackend& backend, const float* left
                                     const ProgressFn& progress, const std::atomic<bool>* cancel) {
     const int stems = std::min(backend.numStems(), kMaxStems);
     if (n < 2 || stems < 1) return nullptr;
+    const int requestedThreads = std::max(1, opt.threads);
 
-    const int64_t chunk = std::max<int64_t>(
+    // ---- window layout
+    const int64_t maxChunk = std::max<int64_t>(
         1, static_cast<int64_t>(opt.chunkSeconds * kSeparationSampleRate));
+    int64_t chunk = maxChunk;
+    if (requestedThreads > 1) {
+        const int64_t even = (n + requestedThreads - 1) / requestedThreads;
+        const int64_t minChunk = std::min<int64_t>(
+            maxChunk, static_cast<int64_t>(opt.minChunkSeconds * kSeparationSampleRate));
+        chunk = std::clamp<int64_t>(even, std::max<int64_t>(1, minChunk), maxChunk);
+    }
     const int64_t ov = std::clamp<int64_t>(
         static_cast<int64_t>(opt.overlapSeconds * kSeparationSampleRate), 0, chunk);
+
+    struct Window { int64_t start, len; bool last; };
+    std::vector<Window> wins;
+    for (int64_t start = 0;; start += chunk) {
+        const bool last = start + chunk + ov >= n;
+        const int64_t end = last ? n : start + chunk + ov;
+        wins.push_back({start, end - start, last});
+        if (last) break;
+    }
+    const int W = static_cast<int>(wins.size());
+    const int T = std::min(requestedThreads, W);
 
     auto track = std::make_unique<TrackData>();
     track->sampleRate = kSeparationSampleRate;
@@ -34,60 +59,119 @@ std::unique_ptr<TrackData> separate(SeparatorBackend& backend, const float* left
     track->numStems = stems;
     for (int s = 0; s < stems; ++s) track->pcm[s].assign(static_cast<size_t>(n) * 2, 0);
 
-    // Count windows for progress reporting.
-    int numWindows = 0;
-    for (int64_t st = 0;; st += chunk) {
-        ++numWindows;
-        if (st + chunk + ov >= n) break;
-    }
+    // Overlap regions are kept as float and blended after all windows finish.
+    // Window k's head = its first `ov` frames, tail = frames [chunk, len).
+    std::vector<std::vector<float>> heads(W), tails(W);
+    std::unique_ptr<std::atomic<float>[]> winProgress(new std::atomic<float>[W]);
+    for (int k = 0; k < W; ++k) winProgress[k].store(0.0f);
 
-    std::vector<float> out;
-    std::vector<float> tail;  // previous window's overlap region, [stem][ch][ov]
-    int64_t tailLen = 0;
+    std::atomic<int> nextWindow{0};
+    std::atomic<bool> failed{false};
+    std::atomic<int> runningWorkers{T};
+    std::exception_ptr firstError;
+    std::mutex errMutex;
+    std::mutex doneMutex;
+    std::condition_variable doneCv;
 
-    auto checkCancel = [&] {
-        if (cancel && cancel->load()) throw Cancelled();
+    auto worker = [&] {
+        std::vector<float> out;
+        for (;;) {
+            if (failed.load() || (cancel && cancel->load())) break;  // don't start new work
+            const int k = nextWindow.fetch_add(1);
+            if (k >= W) break;
+            const Window& w = wins[k];
+            try {
+                out.assign(static_cast<size_t>(stems) * 2 * w.len, 0.0f);
+                backend.process(left + w.start, right + w.start, w.len, out.data(), [&](float p) {
+                    if (failed.load() || (cancel && cancel->load())) throw Cancelled();
+                    winProgress[k].store(std::clamp(p, 0.0f, 1.0f));
+                });
+                if (cancel && cancel->load()) throw Cancelled();
+
+                const int64_t headLen = k > 0 ? ov : 0;
+                const int64_t coreEnd = w.last ? w.len : chunk;
+                if (headLen) heads[k].resize(static_cast<size_t>(stems) * 2 * ov);
+                if (!w.last) tails[k].resize(static_cast<size_t>(stems) * 2 * (w.len - chunk));
+                for (int s = 0; s < stems; ++s) {
+                    int16_t* dst = track->pcm[s].data();
+                    for (int c = 0; c < 2; ++c) {
+                        const int sc = s * 2 + c;
+                        const float* src = out.data() + static_cast<int64_t>(sc) * w.len;
+                        for (int64_t i = headLen; i < coreEnd; ++i)
+                            dst[2 * (w.start + i) + c] = toInt16(src[i]);
+                        if (headLen) std::copy_n(src, ov, heads[k].data() + sc * ov);
+                        if (!w.last)
+                            std::copy_n(src + chunk, w.len - chunk,
+                                        tails[k].data() + sc * (w.len - chunk));
+                    }
+                }
+                winProgress[k].store(1.0f);
+            } catch (...) {
+                std::lock_guard<std::mutex> g(errMutex);
+                if (!firstError) firstError = std::current_exception();
+                failed.store(true);
+            }
+        }
+        {
+            std::lock_guard<std::mutex> g(doneMutex);
+            runningWorkers.fetch_sub(1);
+        }
+        doneCv.notify_all();
     };
 
-    int w = 0;
-    for (int64_t start = 0;; start += chunk, ++w) {
-        checkCancel();
-        const bool last = start + chunk + ov >= n;
-        const int64_t winEnd = last ? n : start + chunk + ov;
-        const int64_t len = winEnd - start;
+    std::vector<std::thread> threads;
+    threads.reserve(T);
+    for (int t = 0; t < T; ++t) threads.emplace_back(worker);
 
-        out.assign(static_cast<size_t>(stems) * 2 * len, 0.0f);
-        backend.process(left + start, right + start, len, out.data(), [&](float p) {
-            checkCancel();
-            if (progress) progress((w + std::clamp(p, 0.0f, 1.0f)) / numWindows);
-        });
+    auto joinAll = [&] {
+        for (auto& th : threads)
+            if (th.joinable()) th.join();
+    };
 
-        const int64_t blend = (w > 0) ? std::min(tailLen, len) : 0;
-        const int64_t writeEnd = last ? len : chunk;  // relative to start
+    // Report progress from *this* thread only (callers may be JNI-bound).
+    float lastReported = -1.0f;
+    try {
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> lk(doneMutex);
+                doneCv.wait_for(lk, std::chrono::milliseconds(100),
+                                [&] { return runningWorkers.load() == 0; });
+            }
+            if (progress && !failed.load()) {
+                float sum = 0.0f;
+                for (int k = 0; k < W; ++k) sum += winProgress[k].load();
+                const float p = sum / static_cast<float>(W);
+                if (p > lastReported) {
+                    lastReported = p;
+                    progress(p);
+                }
+            }
+            if (runningWorkers.load() == 0) break;
+        }
+    } catch (...) {
+        failed.store(true);  // the callback threw: stop workers, then propagate
+        joinAll();
+        throw;
+    }
+    joinAll();
+    if (firstError) std::rethrow_exception(firstError);
+    if (cancel && cancel->load()) throw Cancelled();  // stopped before taking more windows
 
+    // Crossfade the overlaps between neighbouring windows.
+    for (int k = 1; k < W; ++k) {
+        const int64_t start = wins[k].start;
         for (int s = 0; s < stems; ++s) {
             int16_t* dst = track->pcm[s].data();
             for (int c = 0; c < 2; ++c) {
-                const float* src = out.data() + (static_cast<int64_t>(s) * 2 + c) * len;
-                const float* prev = blend ? tail.data() + (static_cast<int64_t>(s) * 2 + c) * tailLen : nullptr;
-                for (int64_t i = 0; i < writeEnd; ++i) {
-                    float v = src[i];
-                    if (i < blend) {
-                        const float a = (static_cast<float>(i) + 0.5f) / static_cast<float>(blend);
-                        v = prev[i] * (1.0f - a) + v * a;
-                    }
-                    dst[2 * (start + i) + c] = toInt16(v);
+                const int sc = s * 2 + c;
+                const float* prev = tails[k - 1].data() + sc * ov;
+                const float* cur = heads[k].data() + sc * ov;
+                for (int64_t i = 0; i < ov; ++i) {
+                    const float a = (static_cast<float>(i) + 0.5f) / static_cast<float>(ov);
+                    dst[2 * (start + i) + c] = toInt16(prev[i] * (1.0f - a) + cur[i] * a);
                 }
             }
         }
-
-        if (last) break;
-
-        // Save [chunk, len) as the next window's crossfade source.
-        tailLen = len - chunk;
-        tail.assign(static_cast<size_t>(stems) * 2 * tailLen, 0.0f);
-        for (int sc = 0; sc < stems * 2; ++sc)
-            std::copy_n(out.data() + sc * len + chunk, tailLen, tail.data() + sc * tailLen);
     }
     if (progress) progress(1.0f);
     return track;
@@ -108,8 +192,23 @@ std::string separateWavFile(SeparatorBackend& backend, const std::string& inWav,
 
     // To 44.1 kHz. Resampling is ~2% of total time, report it as such.
     if (std::fabs(in.sampleRate - kSeparationSampleRate) > 0.5) {
-        L = resample(L.data(), static_cast<int64_t>(L.size()), in.sampleRate, kSeparationSampleRate);
-        R = resample(R.data(), static_cast<int64_t>(R.size()), in.sampleRate, kSeparationSampleRate);
+        // Both channels at once.
+        std::exception_ptr rErr;
+        std::thread rt([&] {
+            try {
+                R = resample(R.data(), static_cast<int64_t>(R.size()), in.sampleRate, kSeparationSampleRate);
+            } catch (...) {
+                rErr = std::current_exception();
+            }
+        });
+        try {
+            L = resample(L.data(), static_cast<int64_t>(L.size()), in.sampleRate, kSeparationSampleRate);
+        } catch (...) {
+            rt.join();
+            throw;
+        }
+        rt.join();
+        if (rErr) std::rethrow_exception(rErr);
     }
     if (progress) progress(0.02f);
 

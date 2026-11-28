@@ -178,23 +178,38 @@ static void testNoClicks() {
 // Mock "model": stem s = input * (s+1)/10. Exactly linear, so crossfading
 // identical overlapping outputs must reproduce the signal perfectly.
 struct MockBackend : SeparatorBackend {
-    int calls = 0;
-    int64_t maxLen = 0;
+    std::atomic<int> calls{0};
+    std::atomic<int64_t> maxLen{0};
+    int sleepMsPerStem = 0;
     int numStems() const override { return 4; }
     void process(const float* L, const float* R, int64_t n, float* out,
                  const std::function<void(float)>& progress) override {
         ++calls;
-        maxLen = std::max(maxLen, n);
+        int64_t m = maxLen.load();
+        while (n > m && !maxLen.compare_exchange_weak(m, n)) {}
         for (int s = 0; s < 4; ++s) {
             const float g = (s + 1) / 10.0f;
             for (int64_t i = 0; i < n; ++i) {
                 out[(s * 2 + 0) * n + i] = L[i] * g;
                 out[(s * 2 + 1) * n + i] = R[i] * g;
             }
+            if (sleepMsPerStem) std::this_thread::sleep_for(std::chrono::milliseconds(sleepMsPerStem));
             progress((s + 1) / 4.0f);
         }
     }
 };
+
+static int maxErrVsLinear(const TrackData& t, const std::vector<float>& L, const std::vector<float>& R) {
+    int maxErr = 0;
+    for (int s = 0; s < 4; ++s)
+        for (int64_t i = 0; i < t.length; ++i) {
+            const int expL = static_cast<int>(std::lrint(L[i] * (s + 1) / 10.0f * 32767));
+            const int expR = static_cast<int>(std::lrint(R[i] * (s + 1) / 10.0f * 32767));
+            maxErr = std::max(maxErr, std::abs(t.pcm[s][2 * i] - expL));
+            maxErr = std::max(maxErr, std::abs(t.pcm[s][2 * i + 1] - expR));
+        }
+    return maxErr;
+}
 
 static void testChunkedSeparation() {
     std::puts("chunked separation");
@@ -216,32 +231,57 @@ static void testChunkedSeparation() {
     CHECK(mock.maxLen <= static_cast<int64_t>(44100 * 1.25) + 1);
     CHECK(monotonic);
     CHECK(lastP == 1.0f);
-    int maxErr = 0;
-    for (int s = 0; s < 4; ++s)
-        for (int64_t i = 0; i < n; ++i) {
-            const int expL = static_cast<int>(std::lrint(L[i] * (s + 1) / 10.0f * 32767));
-            const int expR = static_cast<int>(std::lrint(R[i] * (s + 1) / 10.0f * 32767));
-            maxErr = std::max(maxErr, std::abs(t->pcm[s][2 * i] - expL));
-            maxErr = std::max(maxErr, std::abs(t->pcm[s][2 * i + 1] - expR));
-        }
-    CHECK(maxErr <= 1);  // only rounding
+    CHECK(maxErrVsLinear(*t, L, R) <= 1);  // only rounding
+
+    // Parallel: 3 threads, windows shrink to ~n/3 (min 0.5 s here), result identical.
+    {
+        MockBackend mp;
+        mp.sleepMsPerStem = 2;
+        SeparateOptions popt{1.0, 0.25, 3, 0.5};
+        lastP = -1;
+        monotonic = true;
+        auto tp = separate(mp, L.data(), R.data(), n, popt,
+                           [&](float p) { monotonic &= p >= lastP; lastP = p; }, nullptr);
+        CHECK(tp != nullptr);
+        CHECK(mp.calls >= 3);
+        CHECK(monotonic && lastP == 1.0f);
+        if (tp) CHECK(maxErrVsLinear(*tp, L, R) <= 1);
+    }
 
     // Short input (shorter than one window).
     MockBackend m2;
     auto t2 = separate(m2, L.data(), R.data(), 1000, opt, nullptr, nullptr);
     CHECK(t2 && t2->length == 1000 && m2.calls == 1);
 
-    // Cancellation from another thread mid-way.
-    std::atomic<bool> cancel{false};
-    MockBackend m3;
-    bool threw = false;
-    try {
-        separate(m3, L.data(), R.data(), n, opt, [&](float p) { if (p > 0.4f) cancel = true; }, &cancel);
-    } catch (const Cancelled&) {
-        threw = true;
+    // Cancellation requested from the progress callback mid-way (1 and 3 threads).
+    for (int threads : {1, 3}) {
+        std::atomic<bool> cancel{false};
+        MockBackend m3;
+        m3.sleepMsPerStem = 60;
+        SeparateOptions copt{1.0, 0.25, threads, 0.5};
+        bool threw = false;
+        try {
+            separate(m3, L.data(), R.data(), n, copt, [&](float p) { if (p > 0.05f) cancel = true; }, &cancel);
+        } catch (const Cancelled&) {
+            threw = true;
+        }
+        CHECK(threw);
+        CHECK(m3.calls < 4);
     }
-    CHECK(threw);
-    CHECK(m3.calls < 4);
+
+    // A progress callback that throws must not leave threads running.
+    {
+        MockBackend m4;
+        m4.sleepMsPerStem = 10;
+        bool threw = false;
+        try {
+            separate(m4, L.data(), R.data(), n, SeparateOptions{1.0, 0.25, 3, 0.5},
+                     [&](float p) { if (p > 0.2f) throw std::runtime_error("ui gone"); }, nullptr);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        CHECK(threw);
+    }
 }
 
 static void testResampler() {

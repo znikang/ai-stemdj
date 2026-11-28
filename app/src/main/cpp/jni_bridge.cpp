@@ -1,9 +1,9 @@
 // JNI bridge for com.example.stemdj.NativeBridge
 #include <android/log.h>
 #include <jni.h>
-#include <omp.h>
 
 #include <atomic>
+#include <chrono>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -84,11 +84,14 @@ FN(jstring, separate)(JNIEnv* env, jobject, jlong h, jstring inWav, jstring outD
     std::lock_guard<std::mutex> g(n->sepMutex);
     if (!n->backend || !n->backend->isLoaded()) return env->NewStringUTF("model not loaded");
     n->cancel = false;
-    // Leave two cores free so the audio thread and UI never starve while a
-    // song separates in the background during a set.
+    // Run windows in parallel on all cores but two, so the audio thread and
+    // UI never starve while a song separates during a set.
     const int cores = static_cast<int>(std::thread::hardware_concurrency());
-    omp_set_num_threads(cores > 3 ? cores - 2 : 1);
-    LOGI("separate: start, %d cores, %d omp threads", cores, cores > 3 ? cores - 2 : 1);
+    SeparateOptions opt;
+    opt.threads = cores > 3 ? cores - 2 : 1;
+    n->backend->setIntraOpThreads(1);
+    LOGI("separate: start, %d cores, %d worker threads", cores, opt.threads);
+    const auto t0 = std::chrono::steady_clock::now();
 
     jmethodID onProgress = nullptr;
     if (listener) onProgress = env->GetMethodID(env->GetObjectClass(listener), "onProgress", "(F)V");
@@ -103,8 +106,9 @@ FN(jstring, separate)(JNIEnv* env, jobject, jlong h, jstring inWav, jstring outD
 
     try {
         std::string err = separateWavFile(*n->backend, str(env, inWav), str(env, outDir),
-                                          SeparateOptions{}, progress, &n->cancel);
-        LOGI("separate: done (%s)", err.empty() ? "ok" : err.c_str());
+                                          opt, progress, &n->cancel);
+        const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        LOGI("separate: done in %.1f s (%s)", secs, err.empty() ? "ok" : err.c_str());
         return jstr(env, err);
     } catch (const Cancelled&) {
         LOGI("separate: cancelled");

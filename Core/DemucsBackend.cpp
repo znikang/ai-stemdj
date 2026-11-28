@@ -4,6 +4,10 @@
 
 #include "model.hpp"  // demucs.cpp
 
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
 namespace stemdj {
 
 DemucsBackend::DemucsBackend() : model_(std::make_unique<demucscpp::demucs_model>()) {}
@@ -21,6 +25,11 @@ int DemucsBackend::numStems() const {
 
 void DemucsBackend::process(const float* left, const float* right, int64_t n, float* out,
                             const std::function<void(float)>& progress) {
+#ifdef _OPENMP
+    omp_set_num_threads(intraThreads_);  // per calling thread
+#endif
+    // demucs_inference takes the model by const& and keeps no global state,
+    // so concurrent calls from several threads are safe (as in demucs_mt).
     Eigen::MatrixXf audio(2, n);
     for (int64_t i = 0; i < n; ++i) {
         audio(0, i) = left[i];

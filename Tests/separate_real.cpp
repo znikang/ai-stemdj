@@ -1,9 +1,10 @@
 // End-to-end separation with the real htdemucs model (run in CI).
-// usage: separate_real <model.bin> <input.wav> <outdir>
+// usage: separate_real <model.bin> <input.wav> <outdir> [threads]
 // Exit code 0 = stems written, finite, and summing back to roughly the input.
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 
 #include "DemucsBackend.h"
@@ -25,7 +26,10 @@ int main(int argc, char** argv) {
     std::printf("model loaded: %d stems\n", backend.numStems());
 
     // Short chunks so even a short clip exercises the chunk crossfade path.
-    SeparateOptions opt{12.0, 2.0};
+    const int threads = argc > 4 ? std::atoi(argv[4]) : 1;
+    SeparateOptions opt{12.0, 2.0, threads, 6.0};
+    backend.setIntraOpThreads(threads > 1 ? 1 : 4);
+    std::printf("threads: %d\n", threads);
     int lastDecile = -1;
     const auto t0 = std::chrono::steady_clock::now();
     const std::string err = separateWavFile(backend, argv[2], argv[3], opt, [&](float p) {

@@ -89,7 +89,11 @@ jobs:
         env:
           ASAN_OPTIONS: detect_leaks=0:abort_on_error=1
           UBSAN_OPTIONS: print_stacktrace=1
-        run: mkdir -p /tmp/out && ./separate_real /tmp/model.bin /tmp/in.wav /tmp/out
+        run: |
+          nproc
+          mkdir -p /tmp/out1 /tmp/outN
+          echo "=== 1 thread (old behaviour)"; ./separate_real /tmp/model.bin /tmp/in.wav /tmp/out1 1
+          echo "=== $(nproc) threads";        ./separate_real /tmp/model.bin /tmp/in.wav /tmp/outN $(nproc)
 
   # Install the APK on an emulator, import an MP3, and capture what happens.
   emulator-test:
@@ -99,7 +103,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        api-level: [37, 36, 34]  # Galaxy Z Fold 8 runs Android 17 (API 37)
+        api-level: [36, 34]  # API 37 (Android 17) images not on CI yet
     steps:
       - uses: actions/checkout@v5
 
