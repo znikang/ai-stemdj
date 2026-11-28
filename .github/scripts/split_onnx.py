@@ -38,7 +38,9 @@ for idx, n in enumerate(nodes):
 
 bounds = [round(k * len(nodes) / n_parts) for k in range(n_parts + 1)]
 manifest = ["inputs " + " ".join(graph_inputs), "outputs " + " ".join(graph_outputs)]
-parts = []
+
+# Pass 1: which tensors cross each cut.
+part_io = []
 for p in range(n_parts):
     lo, hi = bounds[p], bounds[p + 1]
     ins, outs = [], []
@@ -52,27 +54,71 @@ for p in range(n_parts):
             if o in graph_outputs or any(c >= hi for c in consumers.get(o, [])):
                 if o not in outs:
                     outs.append(o)
+    part_io.append((lo, hi, ins, outs))
+
+# Pass 2: concrete shapes of every cut tensor, by running the full model with
+# all of them exposed as outputs. NPUs need static shapes; without them QNN
+# rejects nodes with "Cannot get shape" and ORT can't fuse e.g. Erf -> Gelu.
+cut = []
+for _, _, ins, outs in part_io:
+    for t in ins + outs:
+        if t not in cut:
+            cut.append(t)
+probe = onnx.load(src)
+existing = {o.name for o in probe.graph.output}
+for t in cut:
+    if t not in existing and t not in graph_inputs:
+        probe.graph.output.append(onnx.ValueInfoProto(name=t))
+so = ort.SessionOptions()
+so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+probe_sess = ort.InferenceSession(probe.SerializeToString(), so, providers=["CPUExecutionProvider"])
+rng = np.random.default_rng(0)
+feeds = {}
+for i in probe_sess.get_inputs():
+    feeds[i.name] = (rng.standard_normal([d if isinstance(d, int) else 1 for d in i.shape]) * 0.1).astype(np.float32)
+names = [o.name for o in probe_sess.get_outputs()]
+vals = dict(zip(names, probe_sess.run(names, feeds)))
+vals.update(feeds)
+shapes = {t: (vals[t].shape, onnx.helper.np_dtype_to_tensor_dtype(vals[t].dtype)) for t in cut}
+del probe, probe_sess, vals
+
+def set_static(vi):
+    shape, dtype = shapes[vi.name]
+    vi.type.tensor_type.elem_type = dtype
+    dims = vi.type.tensor_type.shape
+    while len(dims.dim):
+        dims.dim.pop()
+    for d in shape:
+        dims.dim.add().dim_value = int(d)
+
+parts = []
+for p, (lo, hi, ins, outs) in enumerate(part_io):
     name = f"htdemucs.part{p}.onnx"
     path = os.path.join(out_dir, name)
     utils.extract_model(src, path, ins, outs, check_model=False)
+    m = onnx.load(path)
+    for vi in list(m.graph.input) + list(m.graph.output):
+        if vi.name in shapes:
+            set_static(vi)
+    m = onnx.shape_inference.infer_shapes(m)
+    onnx.save(m, path)
     size = os.path.getsize(path) / 1e6
-    print(f"part {p}: nodes {lo}-{hi}, {len(ins)} inputs, {len(outs)} outputs, {size:.1f} MB")
+    in_desc = ", ".join(f"{t}{list(shapes[t][0])}" for t in ins[:3])
+    print(f"part {p}: nodes {lo}-{hi}, {len(ins)} inputs, {len(outs)} outputs, {size:.1f} MB; e.g. {in_desc}")
     manifest.append("part " + name)
     parts.append(path)
 
 with open(os.path.join(out_dir, "htdemucs_parts.txt"), "w") as f:
     f.write("\n".join(manifest) + "\n")
 
-# Equivalence check on random input.
+# Equivalence check (same random input as the shape probe).
 full = ort.InferenceSession(src, providers=["CPUExecutionProvider"])
-feeds = {}
-rng = np.random.default_rng(0)
-for i in full.get_inputs():
-    feeds[i.name] = (rng.standard_normal([d if isinstance(d, int) else 1 for d in i.shape]) * 0.1).astype(np.float32)
 ref = dict(zip([o.name for o in full.get_outputs()], full.run(None, feeds)))
 values = dict(feeds)
 for path in parts:
     s = ort.InferenceSession(path, providers=["CPUExecutionProvider"])
+    for i in s.get_inputs():  # every part input must now be fully static
+        assert all(isinstance(d, int) for d in i.shape), f"{path}: dynamic input {i.name} {i.shape}"
     res = s.run(None, {i.name: values[i.name] for i in s.get_inputs()})
     values.update(zip([o.name for o in s.get_outputs()], res))
 for name, r in ref.items():
