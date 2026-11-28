@@ -96,6 +96,10 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        api-level: [36, 34]  # 36 = Android 16 (e.g. Galaxy Z Fold 8)
     steps:
       - uses: actions/checkout@v5
 
@@ -121,7 +125,7 @@ jobs:
       - name: Import an MP3 on the emulator
         uses: reactivecircus/android-emulator-runner@v2
         with:
-          api-level: 34
+          api-level: ${{ matrix.api-level }}
           arch: x86_64
           target: google_apis
           ram-size: 4096M
@@ -132,5 +136,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: emulator-logs
+          name: emulator-logs-api${{ matrix.api-level }}
           path: emulator-out
