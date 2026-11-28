@@ -1,0 +1,30 @@
+name: Inspect QNN packages
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [".github/workflows/inspect-qnn.yml"]
+
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Versions, POM deps and AAR contents
+        run: |
+          M=https://repo1.maven.org/maven2
+          for a in com/microsoft/onnxruntime/onnxruntime-android-qnn com/qualcomm/qti/qnn-runtime com/qualcomm/qti/onnxruntime-android-qnn com/microsoft/onnxruntime/onnxruntime-android; do
+            echo "================ $a"
+            curl -s $M/$a/maven-metadata.xml | grep -o "<version>[^<]*</version>" | tail -8 | tr '\n' ' '; echo
+          done
+          inspect() {  # group/artifact version ext
+            echo "================ $1:$2"
+            curl -sfL -o /tmp/p.pom $M/$1/$2/$(basename $1)-$2.pom && grep -A3 "<dependency>" /tmp/p.pom | grep -E "artifactId|version" | tr -s ' '
+            curl -sfL -o /tmp/p.$3 $M/$1/$2/$(basename $1)-$2.$3 && unzip -l /tmp/p.$3 | grep -E "\.so$|jni/arm64|headers/" | head -60
+          }
+          MSV=$(curl -s $M/com/microsoft/onnxruntime/onnxruntime-android-qnn/maven-metadata.xml | grep -o "<release>[^<]*" | cut -d'>' -f2)
+          QRV=$(curl -s $M/com/qualcomm/qti/qnn-runtime/maven-metadata.xml | grep -o "<release>[^<]*" | cut -d'>' -f2)
+          QOV=$(curl -s $M/com/qualcomm/qti/onnxruntime-android-qnn/maven-metadata.xml | grep -o "<release>[^<]*" | cut -d'>' -f2)
+          inspect com/microsoft/onnxruntime/onnxruntime-android-qnn $MSV aar
+          inspect com/qualcomm/qti/qnn-runtime $QRV aar
+          inspect com/qualcomm/qti/onnxruntime-android-qnn $QOV aar
