@@ -199,7 +199,7 @@ jobs:
           api-level: ${{ matrix.api-level }}
           arch: x86_64
           target: google_apis
-          ram-size: 4096M
+          ram-size: 8192M  # closer to a flagship phone; ONNX peaks ~2.8 GB
           disk-size: 4G
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot
           script: bash .github/scripts/emulator_import_test.sh
