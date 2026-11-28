@@ -74,9 +74,16 @@ jobs:
           git -C /tmp/demucs checkout "$DEMUCS_COMMIT"
           git -C /tmp/demucs submodule update --init vendor/eigen
           curl -L --fail --retry 3 -o /tmp/model.bin "$MODEL_URL"
-          gh release view "v$ORT_VERSION" -R microsoft/onnxruntime --json assets -q '.assets[].name' | grep -i linux-x64 || true
-          gh release download "v$ORT_VERSION" -R microsoft/onnxruntime -p "onnxruntime-linux-x64-1*.tgz" -O /tmp/ort.tgz
-          mkdir -p /tmp/ort && tar xzf /tmp/ort.tgz -C /tmp/ort --strip-components=1 && ls /tmp/ort /tmp/ort/lib
+          # ONNX Runtime for Linux: .so from the official Java jar, headers from the Android AAR
+          M=https://repo1.maven.org/maven2/com/microsoft/onnxruntime
+          curl -L --fail --retry 3 -o /tmp/ort.jar $M/onnxruntime/$ORT_VERSION/onnxruntime-$ORT_VERSION.jar
+          curl -L --fail --retry 3 -o /tmp/ort.aar $M/onnxruntime-android/$ORT_VERSION/onnxruntime-android-$ORT_VERSION.aar
+          mkdir -p /tmp/ort/lib /tmp/ort/include
+          unzip -j -o -q /tmp/ort.jar 'ai/onnxruntime/native/linux-x64/libonnxruntime.so' -d /tmp/ort/lib
+          unzip -j -o -q /tmp/ort.aar 'headers/*' -d /tmp/ort/include
+          SONAME=$(readelf -d /tmp/ort/lib/libonnxruntime.so | sed -n 's/.*SONAME.*\[\(.*\)\]/\1/p')
+          [ -n "$SONAME" ] && [ "$SONAME" != libonnxruntime.so ] && ln -sf libonnxruntime.so /tmp/ort/lib/$SONAME
+          ls -la /tmp/ort/lib /tmp/ort/include
           gh release download models -p htdemucs.onnx -D /tmp --clobber
           sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
 
@@ -122,9 +129,16 @@ jobs:
           git -C /tmp/demucs checkout "$DEMUCS_COMMIT"
           git -C /tmp/demucs submodule update --init vendor/eigen
           curl -L --fail --retry 3 -o /tmp/model.bin "$MODEL_URL"
-          gh release view "v$ORT_VERSION" -R microsoft/onnxruntime --json assets -q '.assets[].name' | grep -i linux-x64 || true
-          gh release download "v$ORT_VERSION" -R microsoft/onnxruntime -p "onnxruntime-linux-x64-1*.tgz" -O /tmp/ort.tgz
-          mkdir -p /tmp/ort && tar xzf /tmp/ort.tgz -C /tmp/ort --strip-components=1 && ls /tmp/ort /tmp/ort/lib
+          # ONNX Runtime for Linux: .so from the official Java jar, headers from the Android AAR
+          M=https://repo1.maven.org/maven2/com/microsoft/onnxruntime
+          curl -L --fail --retry 3 -o /tmp/ort.jar $M/onnxruntime/$ORT_VERSION/onnxruntime-$ORT_VERSION.jar
+          curl -L --fail --retry 3 -o /tmp/ort.aar $M/onnxruntime-android/$ORT_VERSION/onnxruntime-android-$ORT_VERSION.aar
+          mkdir -p /tmp/ort/lib /tmp/ort/include
+          unzip -j -o -q /tmp/ort.jar 'ai/onnxruntime/native/linux-x64/libonnxruntime.so' -d /tmp/ort/lib
+          unzip -j -o -q /tmp/ort.aar 'headers/*' -d /tmp/ort/include
+          SONAME=$(readelf -d /tmp/ort/lib/libonnxruntime.so | sed -n 's/.*SONAME.*\[\(.*\)\]/\1/p')
+          [ -n "$SONAME" ] && [ "$SONAME" != libonnxruntime.so ] && ln -sf libonnxruntime.so /tmp/ort/lib/$SONAME
+          ls -la /tmp/ort/lib /tmp/ort/include
           gh release download models -p htdemucs.onnx -D /tmp --clobber
           sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
       - name: Make 80 s test clip

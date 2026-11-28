@@ -37,7 +37,7 @@ void pad_signal(struct demucsonnx::stft_buffers &stft_buf)
                 stft_buf.padded_waveform_mono_in.end() - stft_buf.pad);
 }
 
-Eigen::FFT<float> get_fft_cfg()
+static Eigen::FFT<float> get_fft_cfg()  // static: demucs.cpp defines the same symbol
 {
     Eigen::FFT<float> cfg;
 
