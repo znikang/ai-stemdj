@@ -24,12 +24,12 @@ class StemRepository(private val context: Context) {
     private val stemsRoot = File(context.filesDir, "stems")
 
     /** meta.json: display name and source uri, written at import (first import date kept). */
-    fun saveMeta(key: String, name: String, uri: Uri) {
+    fun saveMeta(key: String, name: String, uri: Uri?) {
         val dir = File(stemsRoot, key).apply { mkdirs() }
         val f = File(dir, "meta.json")
         val added = runCatching { JSONObject(f.readText()).optLong("added") }.getOrNull()?.takeIf { it > 0 }
             ?: System.currentTimeMillis()
-        f.writeText(JSONObject().put("name", name).put("uri", uri.toString()).put("added", added).toString())
+        f.writeText(JSONObject().put("name", name).put("uri", uri?.toString() ?: "").put("added", added).toString())
     }
 
     fun listSongs(): List<LibrarySong> =
@@ -49,6 +49,12 @@ class StemRepository(private val context: Context) {
         }.sortedByDescending { it.added }
 
     fun deleteSong(key: String) { File(stemsRoot, key).deleteRecursively() }
+
+    /** Mac job ids of the songs on this phone that came from the Mac. */
+    fun macIds(): Set<String> =
+        (stemsRoot.listFiles()?.filter { it.isDirectory } ?: emptyList()).mapNotNull { dir ->
+            runCatching { File(File(dir, Engine.MAC.dirName), "mac_id").readText().trim() }.getOrNull()?.takeIf { it.isNotEmpty() }
+        }.toSet()
 
     fun keyFor(uri: Uri): String {
         val md = MessageDigest.getInstance("SHA-1")

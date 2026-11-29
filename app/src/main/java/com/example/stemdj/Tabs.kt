@@ -167,8 +167,9 @@ fun MacTab(state: DjUiState, vm: DjViewModel) {
                 }
             }
         }
+        if (paired != null) MacLibrary(state, vm, online = found.any { it.name == paired })
         if (state.macJobs.isNotEmpty()) {
-            Text("傳給 Mac 的歌", style = MaterialTheme.typography.titleSmall)
+            Text("傳輸紀錄", style = MaterialTheme.typography.titleSmall)
             for (j in state.macJobs.reversed()) {
                 Card(shape = RoundedCornerShape(14.dp)) {
                     Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -214,6 +215,65 @@ fun MacTab(state: DjUiState, vm: DjViewModel) {
             },
             dismissButton = { TextButton(onClick = { pairing = null }) { Text("取消") } },
         )
+    }
+}
+
+/**
+ * The Mac's own library: songs dragged into StemDJ for Mac. Separated ones
+ * download straight to this phone (6 stems + lyrics), nothing is uploaded.
+ */
+@Composable
+private fun MacLibrary(state: DjUiState, vm: DjViewModel, online: Boolean) {
+    val songs by vm.macSongs.collectAsStateWithLifecycle()
+    val status by vm.macSongsStatus.collectAsStateWithLifecycle()
+    val onPhone by vm.onPhone.collectAsStateWithLifecycle()
+    var query by remember { mutableStateOf("") }
+    LaunchedEffect(online) { if (online) vm.refreshMacSongs() }
+    Card(shape = RoundedCornerShape(16.dp)) {
+        Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Mac 曲庫", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                TextButton(onClick = { vm.refreshMacSongs() }, enabled = online) { Text("重新整理") }
+            }
+            Text("Mac 上分好的歌，點「下載」只拿 6 軌和歌詞，不用上傳。", style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (!online) Text("Mac 不在線上（要開著 StemDJ、在同一個 Wi‑Fi）", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (status.isNotEmpty()) Text(status, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (songs.size > 8) {
+                androidx.compose.material3.OutlinedTextField(query, { query = it }, singleLine = true, label = { Text("搜尋") },
+                    modifier = Modifier.fillMaxWidth())
+            }
+            val shown = songs.filter { query.isBlank() || it.title.contains(query.trim(), ignoreCase = true) }
+            for (s in shown) {
+                val key = "mac-" + s.id
+                val job = state.macJobs.firstOrNull { it.key == key && !it.done && it.error == null }
+                Row(Modifier.fillMaxWidth().height(56.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(s.title, style = MaterialTheme.typography.bodyLarge, maxLines = 1)
+                        val info = listOfNotNull(
+                            s.bpm?.let { String.format(Locale.US, "%.0f BPM", it) },
+                            if (s.duration > 0) fmt(s.duration.toFloat()) else null,
+                            when (s.status) {
+                                "done" -> "6 軌" + if (s.lyrics == "ready") " · 有歌詞" else ""
+                                "separating" -> "Mac 分軌中 ${(s.progress * 100).toInt()}%"
+                                "queued" -> "Mac 排隊中"
+                                "failed" -> "分軌失敗"
+                                else -> s.status
+                            },
+                        ).joinToString(" · ")
+                        Text(info, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+                    }
+                    when {
+                        job != null -> Text("${(job.progress * 100).toInt()}%", style = MaterialTheme.typography.labelLarge)
+                        s.id in onPhone -> Text("✓ 已在手機", style = MaterialTheme.typography.labelLarge,
+                            color = androidx.compose.ui.graphics.Color(0xFF30A46C))
+                        s.done -> Button(onClick = { vm.downloadFromMac(s) }, enabled = online, modifier = Modifier.height(44.dp)) { Text("下載") }
+                        s.status == "failed" -> OutlinedButton(onClick = { vm.requestMacSeparate(s) }, enabled = online) { Text("重分") }
+                        else -> {}
+                    }
+                }
+            }
+        }
     }
 }
 

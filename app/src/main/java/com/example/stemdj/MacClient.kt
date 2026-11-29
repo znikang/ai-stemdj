@@ -20,6 +20,14 @@ import java.net.URLEncoder
 /** A Mac running StemDJ on the same network (Bonjour `_stemdj._tcp`). */
 data class MacService(val name: String, val host: String, val port: Int)
 
+/** A song in the Mac's own library (GET /songs). */
+data class MacSong(
+    val id: String, val title: String, val status: String, val progress: Float,
+    val duration: Double, val bpm: Double?, val lyrics: String, val addedAt: Long, val error: String?,
+) {
+    val done get() = status == "done"
+}
+
 /** Progress of one song sent to the Mac. */
 data class MacJob(val key: String, val title: String, val stage: String, val progress: Float, val done: Boolean = false, val error: String? = null)
 
@@ -143,6 +151,41 @@ class MacClient(private val context: Context) {
         }
 
         // 3. download
+        downloadStems(mac, id, stems, outDir, onStage)
+        return id
+    }
+
+    /** The Mac's library: everything dragged into StemDJ for Mac (separated or not). */
+    fun listSongs(): List<MacSong> {
+        val mac = pairedAddress() ?: throw IOException("還沒有配對 Mac")
+        val a = org.json.JSONArray(request(mac, "GET", "/songs"))
+        return (0 until a.length()).map { i ->
+            val o = a.getJSONObject(i)
+            MacSong(
+                id = o.getString("id"), title = o.optString("title"), status = o.optString("status"),
+                progress = o.optDouble("progress", 0.0).toFloat(), duration = o.optDouble("duration", 0.0),
+                bpm = if (o.has("bpm")) o.optDouble("bpm") else null, lyrics = o.optString("lyrics"),
+                addedAt = (o.optDouble("addedAt", 0.0) * 1000).toLong(), error = o.optString("error").ifBlank { null },
+            )
+        }.sortedByDescending { it.addedAt }
+    }
+
+    /** Downloads a song the Mac already separated (no upload). */
+    fun download(id: String, outDir: File, onStage: (String, Float) -> Unit) {
+        val mac = pairedAddress() ?: throw IOException("還沒有配對 Mac（到「Mac」分頁配對）")
+        val o = JSONObject(request(mac, "GET", "/jobs/$id"))
+        if (o.optString("status") != "done") throw IOException("Mac 還沒分完這首")
+        val a = o.getJSONArray("stems")
+        downloadStems(mac, id, (0 until a.length()).map { a.getString(it) }, outDir, onStage)
+    }
+
+    /** Asks the Mac to separate (again) a song in its library. */
+    fun requestSeparate(id: String) {
+        val mac = pairedAddress() ?: throw IOException("還沒有配對 Mac")
+        request(mac, "POST", "/songs/$id/separate", ByteArray(0), "application/json")
+    }
+
+    private fun downloadStems(mac: MacService, id: String, stems: List<String>, outDir: File, onStage: (String, Float) -> Unit) {
         outDir.mkdirs()
         stems.forEachIndexed { i, name ->
             onStage("下載分軌", i.toFloat() / stems.size)
@@ -155,7 +198,6 @@ class MacClient(private val context: Context) {
         }
         File(outDir, "mac_id").writeText(id)  // to ask for the lyrics later
         onStage("完成", 1f)
-        return id
     }
 
     sealed interface MacLyrics {

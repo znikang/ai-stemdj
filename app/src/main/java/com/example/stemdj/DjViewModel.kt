@@ -420,6 +420,55 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Pairs with the code shown on the Mac; returns an error text or null. */
+    // ------------------------------------------------------------ Mac library
+
+    private val _macSongs = MutableStateFlow<List<MacSong>>(emptyList())
+    val macSongs: StateFlow<List<MacSong>> = _macSongs
+    private val _macSongsStatus = MutableStateFlow("")
+    val macSongsStatus: StateFlow<String> = _macSongsStatus
+    private val _onPhone = MutableStateFlow<Set<String>>(emptySet())
+    /** Mac song ids already downloaded to this phone. */
+    val onPhone: StateFlow<Set<String>> = _onPhone
+
+    fun refreshMacSongs() {
+        viewModelScope.launch(Dispatchers.IO) {
+            _onPhone.value = repo.macIds()
+            _macSongsStatus.value = "讀取 Mac 曲庫…"
+            _macSongsStatus.value = try {
+                _macSongs.value = mac.listSongs()
+                if (_macSongs.value.isEmpty()) "Mac 的曲庫是空的（把歌拖進 Mac 版 StemDJ）" else ""
+            } catch (e: Exception) {
+                "讀不到 Mac 曲庫：${e.message ?: "連線失敗"}"
+            }
+        }
+    }
+
+    /** Downloads a song the Mac already separated: 6 stems + lyrics, nothing uploaded. */
+    fun downloadFromMac(s: MacSong) {
+        val key = "mac-" + s.id
+        val title = s.title
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                mac.download(s.id, repo.stemDir(key, Engine.MAC)) { stage, p -> setMacJob(MacJob(key, title, stage, p)) }
+                repo.saveMeta(key, title, null)
+                setMacJob(MacJob(key, title, "已下載到手機曲庫", 1f, done = true))
+                _onPhone.value = repo.macIds()
+                refreshLibrary()
+                pollMacLyrics(key, s.id)
+            } catch (e: Exception) {
+                setMacJob(MacJob(key, title, "失敗", 0f, error = e.message ?: "下載失敗"))
+            }
+        }
+    }
+
+    fun requestMacSeparate(s: MacSong) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { mac.requestSeparate(s.id) }
+            delay(500)
+            refreshMacSongs()
+        }
+    }
+
     suspend fun pairMac(m: MacService, code: String): String? = withContext(Dispatchers.IO) {
         try { mac.pair(m, code); null } catch (e: Exception) { e.message ?: "配對失敗" }
     }
