@@ -346,11 +346,14 @@ private fun VerticalFader(
                 detectVerticalDragGestures { change, _ -> change.consume(); onChange(toValue(change.position.y)) }
             },
     ) {
+        // The layout can squeeze a fader to (almost) nothing, e.g. for a frame while the
+        // window resizes: shrink the thumb with it instead of crashing on an empty range.
+        if (size.height < 4f || size.width < 4f) return@Canvas
         drawRoundRect(Color(0xFF14161B), cornerRadius = CornerRadius(24f, 24f))
-        drawRect(Color(0xFF2C313B), topLeft = Offset(size.width / 2f - 1.5f, 16f), size = Size(3f, size.height - 32f))
+        drawRect(Color(0xFF2C313B), topLeft = Offset(size.width / 2f - 1.5f, 16f), size = Size(3f, (size.height - 32f).coerceAtLeast(0f)))
         if (centerMark) drawRect(Color(0xFF3A404C), topLeft = Offset(8f, size.height / 2f - 1f), size = Size(size.width - 16f, 2f))
-        val thumbH = 56f
-        val y = (frac * size.height).coerceIn(thumbH / 2f, size.height - thumbH / 2f)
+        val thumbH = minOf(56f, size.height / 3f)
+        val y = (frac.coerceIn(0f, 1f) * size.height).coerceIn(thumbH / 2f, size.height - thumbH / 2f)
         drawRoundRect(Color(0xFFF1F2F4), topLeft = Offset(4f, y - thumbH / 2f), size = Size(size.width - 8f, thumbH),
             cornerRadius = CornerRadius(14f, 14f))
     }
