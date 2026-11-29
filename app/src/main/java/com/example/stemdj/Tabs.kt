@@ -1,5 +1,6 @@
 package com.example.stemdj
 
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -46,7 +47,10 @@ val TAB_NAMES = listOf("DJ", "曲庫", "Mac", "設定")
 fun TabBar(selected: Int, onSelect: (Int) -> Unit, compact: Boolean, modifier: Modifier = Modifier) {
     Surface(modifier, tonalElevation = if (compact) 0.dp else 3.dp, shape = if (compact) RoundedCornerShape(999.dp) else RoundedCornerShape(0.dp)) {
         Row(
-            Modifier.padding(if (compact) 4.dp else 6.dp).let { if (compact) it else it.fillMaxWidth() },
+            // Bottom bar: Android 15+ draws the app under the gesture/nav bar, so keep the
+            // buttons above it (the bar's background still runs to the screen edge).
+            (if (compact) Modifier else Modifier.navigationBarsPadding())
+                .padding(if (compact) 4.dp else 6.dp).let { if (compact) it else it.fillMaxWidth() },
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             TAB_NAMES.forEachIndexed { i, name ->
