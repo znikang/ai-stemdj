@@ -42,6 +42,8 @@ object NativeBridge {
     external fun setPlaying(handle: Long, deck: Int, playing: Boolean)
     external fun seek(handle: Long, deck: Int, seconds: Double)
     external fun setRate(handle: Long, deck: Int, rate: Float)
+    /** Keylock: tempo changes keep the pitch (time-stretch). */
+    external fun setKeylock(handle: Long, deck: Int, on: Boolean)
     external fun setDeckGain(handle: Long, deck: Int, gain: Float)
     external fun setStemGain(handle: Long, deck: Int, stem: Int, gain: Float)
     external fun setStemMute(handle: Long, deck: Int, stem: Int, muted: Boolean)

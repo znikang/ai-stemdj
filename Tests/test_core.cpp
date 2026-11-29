@@ -366,6 +366,67 @@ static void testWavAndPipeline() {
 // Hammers the lock-free handoff: audio thread renders non-stop while the
 // control thread loads tracks, flips params and collects garbage.
 // Run under -fsanitize=thread to catch races, -fsanitize=address for leaks.
+static void testKeylock() {
+    std::puts("keylock (tempo without pitch change)");
+    const double sr = 48000;
+    StemEngine e(sr);
+    e.setCrossfader(0.0f);
+    e.setMasterGain(1.0f);
+    std::vector<float> L, R;
+    Deck& d = e.deck(0);
+    d.loadTrack(makeSineTrack(44100, 8.0));
+    renderSeconds(e, sr, 0.02, L, R);
+    // Only the 440 Hz stem, so the pitch check is clean.
+    d.setStemSolo(kOther, true);
+
+    // Varispeed at +8 %: 440 Hz moves to 475.2 Hz.
+    d.setRate(1.08f);
+    d.setPlaying(true);
+    renderSeconds(e, sr, 0.6, L, R);
+    const size_t settle = static_cast<size_t>(sr * 0.1);
+    CHECK(toneAmp(L, 475.2, sr, settle) > 0.2);
+    CHECK(toneAmp(L, 440, sr, settle) < 0.03);
+
+    // Keylock at +8 %: pitch stays at 440 Hz.
+    d.setKeylock(true);
+    renderSeconds(e, sr, 1.0, L, R);
+    const size_t settle2 = static_cast<size_t>(sr * 0.3);
+    std::printf("  keylock 440 Hz amp %.3f, 475 Hz amp %.3f\n", toneAmp(L, 440, sr, settle2), toneAmp(L, 475.2, sr, settle2));
+    CHECK(toneAmp(L, 440, sr, settle2) > 0.22);
+    CHECK(toneAmp(L, 475.2, sr, settle2) < 0.03);
+    for (float v : L) CHECK(std::isfinite(v));
+
+    // Time still runs at 1.08x.
+    d.seekSeconds(1.0);
+    renderSeconds(e, sr, 1.0, L, R);
+    std::printf("  position after 1 s at 1.08x from 1.0: %.3f\n", d.positionSeconds());
+    CHECK(std::fabs(d.positionSeconds() - 2.08) < 0.03);
+
+    // Pause keeps the audible position; resume continues from it.
+    d.setPlaying(false);
+    renderSeconds(e, sr, 0.1, L, R);
+    const double paused = d.positionSeconds();
+    renderSeconds(e, sr, 0.3, L, R);
+    CHECK(std::fabs(d.positionSeconds() - paused) < 1e-6);
+    CHECK(rms(L) < 1e-6);
+    d.setPlaying(true);
+    renderSeconds(e, sr, 0.5, L, R);
+    CHECK(std::fabs(d.positionSeconds() - (paused + 0.54)) < 0.03);
+    CHECK(toneAmp(L, 440, sr, static_cast<size_t>(sr * 0.1)) > 0.15);
+
+    // Turning keylock off continues from the same place.
+    const double before = d.positionSeconds();
+    d.setKeylock(false);
+    renderSeconds(e, sr, 0.5, L, R);
+    CHECK(std::fabs(d.positionSeconds() - (before + 0.54)) < 0.03);
+
+    // Runs off the end with keylock -> stops by itself.
+    d.setKeylock(true);
+    d.seekSeconds(7.8);
+    renderSeconds(e, sr, 0.6, L, R);
+    CHECK(!d.isPlaying());
+}
+
 static void testThreadStress() {
     std::puts("thread stress");
     StemEngine e(48000);
@@ -388,6 +449,7 @@ static void testThreadStress() {
         e.deck(d).setStemGain(rng() % 4, (rng() % 100) / 50.0f);
         e.deck(d).seekSeconds((rng() % 100) / 1000.0);
         e.deck(d).setRate(0.5f + (rng() % 100) / 100.0f);
+        e.deck(d).setKeylock(rng() % 2);
         e.setCrossfader((rng() % 100) / 100.0f);
         (void)e.deck(d).positionSeconds();
         (void)e.deck(d).peak();
@@ -403,6 +465,7 @@ static void testThreadStress() {
 int main() {
     testEngineBasics();
     testNoClicks();
+    testKeylock();
     testChunkedSeparation();
     testResampler();
     testWavAndPipeline();

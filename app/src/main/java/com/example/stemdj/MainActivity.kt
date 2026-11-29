@@ -449,13 +449,23 @@ private fun DeckControls(i: Int, d: DeckUi, vm: DjViewModel) {
 
     Text("音量", style = MaterialTheme.typography.labelMedium)
     Slider(value = d.volume, onValueChange = { vm.setVolume(i, it) }, valueRange = 0f..1f)
-    // Tempo range like a CDJ: ±8 / ±16 / ±50 %. Varispeed: pitch follows tempo.
+    // Tempo range like a CDJ: ±8 / ±16 / ±50 %. Keylock on: time-stretch keeps
+    // the pitch; off: varispeed (pitch follows tempo, like a turntable).
     var range by remember { mutableStateOf(0.08f) }
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
         Text(
             "Tempo ${String.format(Locale.US, "%+.1f", (d.tempo - 1f) * 100)}%",
             style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f),
         )
+        FilterChip(
+            selected = d.keylock, onClick = { vm.setKeylock(i, !d.keylock) },
+            label = { Text("Keylock") },
+        )
+        TextButton(onClick = { vm.setTempo(i, 1f) }) { Text("歸零") }
+    }
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(if (d.keylock) "變速不變調" else "黑膠式變速（音高跟著變）",
+            style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
         for (r in listOf(0.08f, 0.16f, 0.5f)) {
             FilterChip(
                 selected = range == r,
@@ -467,7 +477,6 @@ private fun DeckControls(i: Int, d: DeckUi, vm: DjViewModel) {
                 label = { Text("±${(r * 100).toInt()}") },
             )
         }
-        TextButton(onClick = { vm.setTempo(i, 1f) }) { Text("歸零") }
     }
     Slider(value = d.tempo.coerceIn(1f - range, 1f + range), onValueChange = { vm.setTempo(i, it) },
         valueRange = (1f - range)..(1f + range))

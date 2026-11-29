@@ -81,6 +81,9 @@ public:
     void seekSeconds(double s) { seekRequest_.store(s < 0 ? 0 : s); }
     void setRate(float r) { rate_.store(r < 0.25f ? 0.25f : (r > 4.f ? 4.f : r)); }
     void setGain(float g) { gain_.store(g < 0 ? 0 : g); }
+    // Keylock: tempo changes keep the pitch (time-stretch) instead of varispeed.
+    void setKeylock(bool on) { keylock_.store(on); }
+    bool keylock() const { return keylock_.load(); }
     void setStemGain(int stem, float g);
     void setStemMute(int stem, bool m);
     void setStemSolo(int stem, bool s);
@@ -96,7 +99,16 @@ public:
     void render(float* outL, float* outR, int frames);
 
 private:
+    struct Stretcher;  // Signalsmith Stretch + its buffers (StemEngine.cpp)
+
     void computeTargets(float* targets) const;
+    void renderVarispeed(float* outL, float* outR, int frames, const float* targets, bool playing,
+                         float& blockPeak);
+    void renderKeylock(float* outL, float* outR, int frames, const float* targets, bool playing,
+                       float& blockPeak);
+    // Mixes `count` track frames from readPos_ (1x speed) into inL/inR, zero past the end.
+    void mixInput(float* inL, float* inR, int count, const float* targets);
+    double heardPos() const;  // track frame that is audible now (keylock adds latency)
 
     // shared
     std::atomic<TrackData*> pending_{nullptr};
@@ -106,6 +118,7 @@ private:
     std::atomic<double> seekRequest_{-1.0};
     std::atomic<float> rate_{1.0f};
     std::atomic<float> gain_{1.0f};
+    std::atomic<bool> keylock_{false};
     std::array<std::atomic<float>, kMaxStems> stemGain_;
     std::array<std::atomic<bool>, kMaxStems> stemMute_;
     std::array<std::atomic<bool>, kMaxStems> stemSolo_;
@@ -120,6 +133,11 @@ private:
     float smoothCoef_ = 0.01f;
     std::array<float, kMaxStems> curStemGain_{};
     float curPlay_ = 0.0f;  // ramps 0..1 on play/pause to avoid clicks
+    std::unique_ptr<Stretcher> st_;
+    bool stretchOn_ = false;      // keylock path active
+    bool stretchPrimed_ = false;  // outputSeek done since the last jump
+    double stretchAcc_ = 0.0;     // fractional input frames
+    double stretchLead_ = 0;      // input frames fed ahead of what is heard (stretcher pre-roll)
 };
 
 class StemEngine {

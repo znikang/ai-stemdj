@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cmath>
 
+#include "third_party/signalsmith/signalsmith-stretch.h"
+
 namespace stemdj {
 
 namespace {
@@ -17,7 +19,22 @@ float smoothingCoef(double sampleRate) {
 
 // ============================================================ Deck
 
-Deck::Deck() {
+// Keylock: Signalsmith Stretch runs at the stems' own sample rate (44.1 kHz;
+// using its transpose to also convert the rate measurably detunes, ~0.3 %),
+// writes into a small FIFO, and the FIFO is resampled to the output rate.
+struct Deck::Stretcher {
+    static constexpr double kRate = 44100.0;  // stems are always 44.1 kHz
+    static constexpr int kMaxInput = 32768;   // outputSeekLength at 4x is ~20k
+    static constexpr int kChunk = 256;        // stretched frames per process() call
+    static constexpr int kFifo = 4096;
+    signalsmith::stretch::SignalsmithStretch<float> s;
+    std::vector<float> inL, inR, fifoL, fifoR;
+    int fifoCount = 0;    // valid frames in the FIFO
+    double fifoPos = 0;   // fractional read position in the FIFO
+    double trackRate = 0;
+};
+
+Deck::Deck() : st_(std::make_unique<Stretcher>()) {
     for (int s = 0; s < kMaxStems; ++s) {
         stemGain_[s].store(1.0f);
         stemMute_[s].store(false);
@@ -35,6 +52,23 @@ Deck::~Deck() {
 void Deck::prepare(double outputSampleRate) {
     outputRate_ = outputSampleRate > 0 ? outputSampleRate : 48000.0;
     smoothCoef_ = smoothingCoef(outputRate_);
+    // Control thread, stream stopped: configure and pre-allocate everything so
+    // the audio thread never allocates (outputSeek grows two scratch buffers
+    // the first time it runs).
+    Stretcher& st = *st_;
+    st.s.presetCheaper(2, static_cast<float>(Stretcher::kRate), true);
+    st.inL.assign(Stretcher::kMaxInput, 0.0f);
+    st.inR.assign(Stretcher::kMaxInput, 0.0f);
+    st.fifoL.assign(Stretcher::kFifo, 0.0f);
+    st.fifoR.assign(Stretcher::kFifo, 0.0f);
+    st.fifoCount = 0;
+    st.fifoPos = 0;
+    float* in[2] = {st.inL.data(), st.inR.data()};
+    st.s.outputSeek(in, std::min(Stretcher::kMaxInput, st.s.outputSeekLength(4.0f)));
+    st.s.reset();
+    st.trackRate = 0;
+    stretchOn_ = false;
+    stretchPrimed_ = false;
 }
 
 void Deck::loadTrack(std::unique_ptr<TrackData> track) {
@@ -90,6 +124,7 @@ void Deck::render(float* outL, float* outR, int frames) {
             current_ = incoming;
             readPos_ = 0.0;
             curPlay_ = 0.0f;
+            stretchPrimed_ = false;
             positionSec_.store(0.0);
             durationSec_.store(static_cast<double>(current_->length) / current_->sampleRate);
             loaded_.store(true);
@@ -103,24 +138,65 @@ void Deck::render(float* outL, float* outR, int frames) {
     const TrackData& tr = *current_;
     const int64_t last = tr.length - 1;
 
-    // 2. Seek.
+    // 2. Keylock switched: continue from what is audible now, re-prime.
+    const bool wantStretch = keylock_.load(std::memory_order_relaxed);
+    if (wantStretch != stretchOn_) {
+        readPos_ = heardPos();
+        stretchOn_ = wantStretch;
+        stretchPrimed_ = false;
+    }
+
+    // 3. Seek.
     const double seek = seekRequest_.exchange(-1.0, std::memory_order_acq_rel);
-    if (seek >= 0.0) readPos_ = std::min(seek * tr.sampleRate, static_cast<double>(last));
+    if (seek >= 0.0) {
+        readPos_ = std::min(seek * tr.sampleRate, static_cast<double>(last));
+        stretchPrimed_ = false;
+    }
 
     const bool playing = playing_.load(std::memory_order_relaxed);
     if (!playing && curPlay_ < 1e-4f) {
+        if (stretchPrimed_) {  // paused: resume from the audible position
+            readPos_ = heardPos();
+            stretchPrimed_ = false;
+        }
         curPlay_ = 0.0f;
+        positionSec_.store(readPos_ / tr.sampleRate, std::memory_order_relaxed);
         peak_.store(peak_.load(std::memory_order_relaxed) * 0.9f, std::memory_order_relaxed);
         return;
     }
 
     float targets[kMaxStems];
     computeTargets(targets);
+    float blockPeak = 0.0f;
+    if (stretchOn_)
+        renderKeylock(outL, outR, frames, targets, playing, blockPeak);
+    else
+        renderVarispeed(outL, outR, frames, targets, playing, blockPeak);
+
+    positionSec_.store(heardPos() / tr.sampleRate, std::memory_order_relaxed);
+    const float decayed = peak_.load(std::memory_order_relaxed) * 0.9f;
+    peak_.store(std::max(decayed, blockPeak), std::memory_order_relaxed);
+}
+
+double Deck::heardPos() const {
+    if (!current_) return 0.0;
+    double p = readPos_;
+    if (stretchOn_ && stretchPrimed_) {
+        // fed input not yet heard: the stretcher's pre-roll plus the FIFO (at the playback rate)
+        const Stretcher& st = *st_;
+        p -= stretchLead_ + (st.fifoCount - st.fifoPos) * rate_.load(std::memory_order_relaxed);
+    }
+    return std::clamp(p, 0.0, static_cast<double>(current_->length - 1));
+}
+
+void Deck::renderVarispeed(float* outL, float* outR, int frames, const float* targets, bool playing,
+                           float& blockPeak) {
+    const TrackData& tr = *current_;
+    const int64_t last = tr.length - 1;
     const float playTarget = playing ? 1.0f : 0.0f;
     const double step = rate_.load(std::memory_order_relaxed) * tr.sampleRate / outputRate_;
     const int n = tr.numStems;
     const float k = smoothCoef_;
-    float blockPeak = 0.0f;
 
     for (int i = 0; i < frames; ++i) {
         if (readPos_ >= static_cast<double>(last)) {
@@ -154,10 +230,97 @@ void Deck::render(float* outL, float* outR, int frames) {
             break;
         }
     }
+}
 
-    positionSec_.store(readPos_ / tr.sampleRate, std::memory_order_relaxed);
-    const float decayed = peak_.load(std::memory_order_relaxed) * 0.9f;
-    peak_.store(std::max(decayed, blockPeak), std::memory_order_relaxed);
+void Deck::mixInput(float* inL, float* inR, int count, const float* targets) {
+    const TrackData& tr = *current_;
+    const int n = tr.numStems;
+    const float k = smoothCoef_;
+    int64_t idx = static_cast<int64_t>(readPos_);
+    for (int i = 0; i < count; ++i, ++idx) {
+        float l = 0.0f, r = 0.0f;
+        if (idx >= 0 && idx < tr.length) {
+            for (int s = 0; s < n; ++s) {
+                curStemGain_[s] += (targets[s] - curStemGain_[s]) * k;
+                const int16_t* p = tr.pcm[s].data() + 2 * idx;
+                l += curStemGain_[s] * static_cast<float>(p[0]);
+                r += curStemGain_[s] * static_cast<float>(p[1]);
+            }
+        }
+        inL[i] = l * kInt16ToFloat;
+        inR[i] = r * kInt16ToFloat;
+    }
+    readPos_ += count;
+}
+
+void Deck::renderKeylock(float* outL, float* outR, int frames, const float* targets, bool playing,
+                         float& blockPeak) {
+    const TrackData& tr = *current_;
+    Stretcher& st = *st_;
+    const double last = static_cast<double>(tr.length - 1);
+    const double rate = rate_.load(std::memory_order_relaxed);
+    if (st.trackRate != tr.sampleRate) {  // only a non-44.1 kHz track needs transposing
+        st.trackRate = tr.sampleRate;
+        st.s.setTransposeFactor(static_cast<float>(tr.sampleRate / Stretcher::kRate));
+    }
+    // track frames consumed per stretched frame; stretched frames per output frame
+    const double inPerFrame = rate * tr.sampleRate / Stretcher::kRate;
+    const double step = Stretcher::kRate / outputRate_;
+    float* in[2] = {st.inL.data(), st.inR.data()};
+    if (!stretchPrimed_) {
+        // Pre-roll so the next stretched sample is exactly readPos_.
+        const int len = std::min(Stretcher::kMaxInput, st.s.outputSeekLength(static_cast<float>(inPerFrame)));
+        mixInput(st.inL.data(), st.inR.data(), len, targets);
+        st.s.outputSeek(in, len);
+        stretchLead_ = len;
+        stretchAcc_ = 0.0;
+        st.fifoCount = 0;
+        st.fifoPos = 0;
+        stretchPrimed_ = true;
+    }
+
+    // Enough stretched frames for this block (+1 for interpolation).
+    const int need = static_cast<int>(st.fifoPos + frames * step) + 2;
+    while (st.fifoCount < need && st.fifoCount + Stretcher::kChunk <= Stretcher::kFifo) {
+        stretchAcc_ += Stretcher::kChunk * inPerFrame;
+        const int n = std::min(static_cast<int>(stretchAcc_), Stretcher::kMaxInput);
+        stretchAcc_ -= n;
+        mixInput(st.inL.data(), st.inR.data(), n, targets);
+        float* out[2] = {st.fifoL.data() + st.fifoCount, st.fifoR.data() + st.fifoCount};
+        st.s.process(in, n, out, Stretcher::kChunk);
+        st.fifoCount += Stretcher::kChunk;
+    }
+    stretchLead_ = st.s.outputSeekLength(static_cast<float>(inPerFrame));
+
+    const float playTarget = playing ? 1.0f : 0.0f;
+    const float k = smoothCoef_;
+    for (int i = 0; i < frames; ++i) {
+        const int idx = static_cast<int>(st.fifoPos);
+        if (idx + 1 >= st.fifoCount) break;  // FIFO ran dry (only at absurd rates)
+        const float frac = static_cast<float>(st.fifoPos - idx);
+        curPlay_ += (playTarget - curPlay_) * k;
+        const float l = (st.fifoL[idx] + frac * (st.fifoL[idx + 1] - st.fifoL[idx])) * curPlay_;
+        const float r = (st.fifoR[idx] + frac * (st.fifoR[idx + 1] - st.fifoR[idx])) * curPlay_;
+        outL[i] += l;
+        outR[i] += r;
+        blockPeak = std::max(blockPeak, std::max(std::fabs(l), std::fabs(r)));
+        st.fifoPos += step;
+    }
+    // Drop consumed frames.
+    const int used = std::min(static_cast<int>(st.fifoPos), st.fifoCount);
+    if (used > 0) {
+        std::copy(st.fifoL.begin() + used, st.fifoL.begin() + st.fifoCount, st.fifoL.begin());
+        std::copy(st.fifoR.begin() + used, st.fifoR.begin() + st.fifoCount, st.fifoR.begin());
+        st.fifoCount -= used;
+        st.fifoPos -= used;
+    }
+
+    if (heardPos() >= last) {  // reached the end
+        readPos_ = last;
+        stretchPrimed_ = false;
+        curPlay_ = 0.0f;
+        playing_.store(false, std::memory_order_relaxed);
+    }
 }
 
 // ============================================================ StemEngine

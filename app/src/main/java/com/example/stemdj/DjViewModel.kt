@@ -39,6 +39,7 @@ data class DeckUi(
     val solo: List<Boolean> = List(6) { false },
     val volume: Float = 1f,
     val tempo: Float = 1f,
+    val keylock: Boolean = true,
 )
 
 /** State of the "測試 NPU" button (runs every config in NPU_CONFIGS in an isolated process). */
@@ -67,6 +68,7 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
     val state: StateFlow<DjUiState> = _state
 
     init {
+        for (d in 0..1) NativeBridge.setKeylock(h, d, _state.value.decks[d].keylock)
         // Poll playback state ~30x/s. Cheap: one JNI call per deck.
         viewModelScope.launch {
             val buf = FloatArray(5)
@@ -477,6 +479,11 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
     fun setVolume(deck: Int, v: Float) {
         NativeBridge.setDeckGain(h, deck, v)
         updateDeck(deck) { it.copy(volume = v) }
+    }
+
+    fun setKeylock(deck: Int, on: Boolean) {
+        NativeBridge.setKeylock(h, deck, on)
+        updateDeck(deck) { it.copy(keylock = on) }
     }
 
     fun setTempo(deck: Int, t: Float) {
