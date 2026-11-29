@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 # Builds the debug APK on your own computer (no GitHub Actions needed).
 #   git clone https://github.com/znikang/ai-stemdj && cd ai-stemdj && ./build_local.sh
-# Downloads the models into app/src/main/assets, then builds with Gradle 8.x if
-# it is installed. Easiest: run this once, then open the folder in Android
-# Studio and press Run (it fetches the right Gradle by itself).
+# Downloads the models into app/src/main/assets and builds with the Gradle
+# wrapper (Gradle 8.11.1, downloaded on first run) on JDK 17 or 21.
 # Installs to a USB-connected phone with --install.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -18,12 +17,25 @@ for m in htdemucs htdemucs_6s; do
 done
 export ANDROID_HOME=${ANDROID_HOME:-$HOME/Library/Android/sdk}
 [ -f local.properties ] || echo "sdk.dir=$ANDROID_HOME" > local.properties
-if command -v gradle >/dev/null && gradle --version 2>/dev/null | grep -q "^Gradle 8\."; then
-  gradle assembleDebug
-else
-  echo "模型已下載好。用 Android Studio 打開這個資料夾（File → Open），等它同步完，接上手機按 ▶ Run。"
-  exit 0
+
+# Gradle 8.11 + AGP 8.7 need JDK 17 or 21 (JDK 24+ fails, e.g. "A restricted
+# method in java.lang.System has been called"). Pick one if JAVA_HOME isn't.
+jdk_major() { "$1/bin/java" -version 2>&1 | head -1 | sed -E 's/.*version "([0-9]+).*/\1/'; }
+ok_jdk() { [ -x "$1/bin/java" ] && case "$(jdk_major "$1")" in 17|21) return 0;; esac; return 1; }
+if [ -z "${JAVA_HOME:-}" ] || ! ok_jdk "$JAVA_HOME"; then
+  JAVA_HOME=""
+  for c in "$(/usr/libexec/java_home -v 17 2>/dev/null)" "$(/usr/libexec/java_home -v 21 2>/dev/null)" \
+           "/Applications/Android Studio.app/Contents/jbr/Contents/Home"; do
+    if [ -n "$c" ] && ok_jdk "$c"; then JAVA_HOME="$c"; break; fi
+  done
+  if [ -z "$JAVA_HOME" ]; then
+    echo "需要 JDK 17 或 21（找不到）。安裝：brew install --cask temurin@17 ，再執行一次。"
+    exit 1
+  fi
+  export JAVA_HOME
 fi
+echo "JDK：$JAVA_HOME"
+./gradlew assembleDebug
 APK=app/build/outputs/apk/debug/app-debug.apk
 echo "完成：$APK"
 if [ "${1:-}" = "--install" ]; then "$ANDROID_HOME/platform-tools/adb" install -r "$APK"; fi
