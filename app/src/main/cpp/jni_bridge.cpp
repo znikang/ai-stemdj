@@ -44,7 +44,7 @@ struct Native {
     std::atomic<bool> cancel{false};
 };
 
-constexpr int kEngineDemucsCpp = 0;
+// Engine ids from Kotlin (Engine.id): 0 = demucs.cpp (the default path below),
 constexpr int kEngineOnnx = 1;
 constexpr int kEngineNpu = 2;  // ONNX Runtime + QNN (Hexagon NPU), CPU fallback
 
