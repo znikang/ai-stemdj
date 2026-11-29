@@ -212,7 +212,7 @@ class MacClient(private val context: Context) {
     /** Takes a job out of the Mac's queue, or stops it if it is separating. */
     fun cancelJob(id: String) {
         val mac = pairedAddress() ?: return
-        request(mac, "POST", "/jobs/$id/cancel")
+        request(mac, "POST", "/jobs/$id/cancel", ByteArray(0), "application/json")
     }
 
     fun lyrics(id: String): MacLyrics = runCatching {
