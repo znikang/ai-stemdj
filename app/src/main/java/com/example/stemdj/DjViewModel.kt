@@ -40,6 +40,9 @@ data class DeckUi(
     val volume: Float = 1f,
     val tempo: Float = 1f,
     val keylock: Boolean = true,
+    val tags: SongTags? = null,       // title/artist used for the lyrics search
+    val lyrics: SongLyrics? = null,
+    val lyricsStatus: String = "",    // "搜尋歌詞中…", "找不到歌詞", errors; "" when lyrics are shown
 )
 
 /** State of the "測試 NPU" button (runs every config in NPU_CONFIGS in an isolated process). */
@@ -382,6 +385,7 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
                 val key = repo.keyFor(uri)
                 val title = repo.displayName(uri)
                 updateDeck(deck) { it.copy(title = title, key = key) }
+                fetchLyrics(deck, key, uri, title)
                 if (repo.isSeparated(key, engine)) {
                     loadDeck(deck, key, engine, null) // cached: instant
                 } else {
@@ -395,6 +399,72 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun cancelSeparation() = SeparationService.cancelCurrent(getApplication())
+
+    // ----------------------------------------------------------------- lyrics
+
+    private val lyricsStore by lazy { LyricsStore(getApplication()) }
+
+    /** Saved lyrics, else tags -> LRCLIB. Runs alongside separation. */
+    private fun fetchLyrics(deck: Int, key: String, uri: Uri, fileName: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            lyricsStore.load(key)?.let { l ->
+                updateDeckIf(deck, key) { it.copy(lyrics = l, lyricsStatus = "", tags = lyricsStore.loadTags(key)) }
+                return@launch
+            }
+            val tags = lyricsStore.loadTags(key) ?: readSongTags(getApplication(), uri, fileName).also { lyricsStore.saveTags(key, it) }
+            updateDeckIf(deck, key) { it.copy(tags = tags, lyrics = null, lyricsStatus = "搜尋歌詞中…") }
+            val status = try {
+                val hit = LrcLib.find(tags)
+                if (hit != null) {
+                    val l = hit.toLyrics()
+                    lyricsStore.save(key, l)
+                    updateDeckIf(deck, key) { it.copy(lyrics = l) }
+                    ""
+                } else "找不到歌詞（可以手動搜尋）"
+            } catch (e: Exception) {
+                "歌詞搜尋失敗：${e.message ?: "網路錯誤"}"
+            }
+            updateDeckIf(deck, key) { it.copy(lyricsStatus = status) }
+        }
+    }
+
+    /** Manual search from the lyrics dialog. */
+    suspend fun searchLyrics(title: String, artist: String, durationSec: Double): List<LrcLib.Hit> =
+        withContext(Dispatchers.IO) {
+            val hits = LrcLib.search(title, artist).ifEmpty { if (artist.isNotBlank()) LrcLib.search("$artist $title") else emptyList() }
+            LrcLib.rank(hits, durationSec)
+        }
+
+    fun pickLyrics(deck: Int, hit: LrcLib.Hit, title: String, artist: String) {
+        val d = _state.value.decks[deck]
+        val key = d.key ?: return
+        val l = hit.toLyrics()
+        val tags = (d.tags ?: SongTags("", "", "", d.duration.toDouble())).copy(title = title, artist = artist)
+        viewModelScope.launch(Dispatchers.IO) {
+            lyricsStore.save(key, l)
+            lyricsStore.saveTags(key, tags)
+        }
+        updateDeck(deck) { it.copy(lyrics = l, lyricsStatus = "", tags = tags) }
+    }
+
+    fun clearLyrics(deck: Int) {
+        val key = _state.value.decks[deck].key ?: return
+        viewModelScope.launch(Dispatchers.IO) { lyricsStore.clear(key) }
+        updateDeck(deck) { it.copy(lyrics = null, lyricsStatus = "已移除歌詞") }
+    }
+
+    /** + = lyrics appear later. Saved with the song. */
+    fun shiftLyrics(deck: Int, deltaMs: Long) {
+        val d = _state.value.decks[deck]
+        val key = d.key ?: return
+        val l = d.lyrics?.let { it.copy(offsetMs = it.offsetMs + deltaMs) } ?: return
+        viewModelScope.launch(Dispatchers.IO) { lyricsStore.save(key, l) }
+        updateDeck(deck) { it.copy(lyrics = l) }
+    }
+
+    private fun updateDeckIf(deck: Int, key: String, f: (DeckUi) -> DeckUi) {
+        updateDeck(deck) { if (it.key == key) f(it) else it }
+    }
 
     private fun loadDeck(deck: Int, key: String, engine: Engine, sepSeconds: Float?) {
         updateDeck(deck) { it.copy(status = DeckStatus.Loading, stage = "載入 stems", sepSeconds = sepSeconds) }

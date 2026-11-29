@@ -11,6 +11,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.viewModels
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -18,6 +19,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
@@ -30,6 +32,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
@@ -53,6 +56,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import java.io.File
+import kotlinx.coroutines.launch
 import java.util.Locale
 
 class MainActivity : ComponentActivity() {
@@ -408,6 +412,122 @@ private fun ExportDialog(index: Int, d: DeckUi, vm: DjViewModel, onDismiss: () -
     )
 }
 
+/** Current + next lyric line, following the deck's position (track time, so tempo and keylock don't matter). */
+@Composable
+private fun LyricsBar(i: Int, d: DeckUi, vm: DjViewModel) {
+    var open by remember { mutableStateOf(false) }
+    val l = d.lyrics
+    Row(
+        Modifier.fillMaxWidth().clickable { open = true }.padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            when {
+                l != null && l.hasSync -> {
+                    val idx = l.lineAt((d.position * 1000).toLong())
+                    val cur = l.synced.getOrNull(idx)?.text?.ifBlank { "♪" } ?: "♪"
+                    val next = l.synced.getOrNull(idx + 1)?.text.orEmpty()
+                    Text(cur, style = MaterialTheme.typography.titleMedium, maxLines = 2)
+                    if (next.isNotBlank()) Text(next, style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+                }
+                l != null -> Text("有歌詞，但沒有時間軸（點這裡看全文）", style = MaterialTheme.typography.bodySmall)
+                d.lyricsStatus.isNotEmpty() -> Text(d.lyricsStatus, style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                else -> Text("歌詞", style = MaterialTheme.typography.bodySmall)
+            }
+        }
+        Text("歌詞", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+    }
+    if (open) LyricsDialog(i, d, vm) { open = false }
+}
+
+@Composable
+private fun LyricsDialog(i: Int, d: DeckUi, vm: DjViewModel, onDismiss: () -> Unit) {
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    var title by remember { mutableStateOf(d.tags?.title ?: d.title.substringBeforeLast('.')) }
+    var artist by remember { mutableStateOf(d.tags?.artist.orEmpty()) }
+    var searching by remember { mutableStateOf(false) }
+    var hits by remember { mutableStateOf<List<LrcLib.Hit>?>(null) }
+    var err by remember { mutableStateOf<String?>(null) }
+    var searchMode by remember { mutableStateOf(d.lyrics == null) }
+    val l = d.lyrics
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (searchMode) "搜尋歌詞（LRCLIB）" else "${l?.trackName} · ${l?.artistName}", maxLines = 2) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (searchMode) {
+                    OutlinedTextField(title, { title = it }, label = { Text("歌名") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(artist, { artist = it }, label = { Text("歌手（可以空白）") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    Button(
+                        onClick = {
+                            searching = true; err = null
+                            scope.launch {
+                                try { hits = vm.searchLyrics(title, artist, d.duration.toDouble()) }
+                                catch (e: Exception) { err = e.message ?: "網路錯誤" }
+                                searching = false
+                            }
+                        },
+                        enabled = title.isNotBlank() && !searching,
+                    ) { Text(if (searching) "搜尋中…" else "搜尋") }
+                    err?.let { Text("搜尋失敗：$it", color = MaterialTheme.colorScheme.error) }
+                    hits?.let { list ->
+                        if (list.isEmpty()) Text("沒找到。試試只填歌名，或換成原文歌名。")
+                        androidx.compose.foundation.lazy.LazyColumn(Modifier.heightIn(max = 320.dp)) {
+                            items(list.size) { k ->
+                                val h = list[k]
+                                Column(Modifier.fillMaxWidth().clickable { vm.pickLyrics(i, h, title, artist); onDismiss() }.padding(vertical = 8.dp)) {
+                                    Text("${h.trackName} · ${h.artistName}", style = MaterialTheme.typography.bodyMedium, maxLines = 2)
+                                    Text(
+                                        "${fmt(h.durationSec.toFloat())}" + (if (d.duration > 0) "（這首 ${fmt(d.duration)}）" else "") +
+                                            " · " + if (h.synced != null) "有時間軸" else "純文字",
+                                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } else if (l != null) {
+                    if (l.hasSync) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text("時間微調 ${"%+.1f".format(l.offsetMs / 1000.0)} 秒", style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
+                            OutlinedButton(onClick = { vm.shiftLyrics(i, -100) }) { Text("早 0.1") }
+                            OutlinedButton(onClick = { vm.shiftLyrics(i, 100) }) { Text("晚 0.1") }
+                        }
+                        val cur = l.lineAt((d.position * 1000).toLong())
+                        val listState = androidx.compose.foundation.lazy.rememberLazyListState()
+                        androidx.compose.runtime.LaunchedEffect(cur) { if (cur > 2) listState.animateScrollToItem(cur - 2) }
+                        androidx.compose.foundation.lazy.LazyColumn(Modifier.heightIn(max = 360.dp), state = listState) {
+                            items(l.synced.size) { k ->
+                                val line = l.synced[k]
+                                Text(
+                                    line.text.ifBlank { "♪" },
+                                    modifier = Modifier.fillMaxWidth().clickable { if (d.duration > 0) vm.seek(i, ((line.timeMs + l.offsetMs) / 1000f / d.duration).coerceIn(0f, 1f)) }.padding(vertical = 4.dp),
+                                    style = if (k == cur) MaterialTheme.typography.titleMedium else MaterialTheme.typography.bodyMedium,
+                                    color = if (k == cur) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                )
+                            }
+                        }
+                        Text("點一句可以跳到那裡", style = MaterialTheme.typography.bodySmall)
+                    } else {
+                        androidx.compose.foundation.lazy.LazyColumn(Modifier.heightIn(max = 400.dp)) {
+                            item { Text(l.plain) }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("關閉") } },
+        dismissButton = {
+            Row {
+                if (!searchMode) TextButton(onClick = { searchMode = true }) { Text("換一個版本") }
+                if (l != null) TextButton(onClick = { vm.clearLyrics(i); onDismiss() }) { Text("移除") }
+            }
+        },
+    )
+}
+
 @Composable
 private fun DeckControls(i: Int, d: DeckUi, vm: DjViewModel) {
     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -420,6 +540,7 @@ private fun DeckControls(i: Int, d: DeckUi, vm: DjViewModel) {
         value = if (d.duration > 0) (d.position / d.duration).coerceIn(0f, 1f) else 0f,
         onValueChange = { vm.seek(i, it) },
     )
+    LyricsBar(i, d, vm)
 
     // Stem pads: tap to mute/unmute. Lit = audible. 6 stems: two rows of 3.
     for (row in padRows(d.stems)) {
