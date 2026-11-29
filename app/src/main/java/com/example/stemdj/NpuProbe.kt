@@ -63,7 +63,6 @@ class NpuProbeService : Service() {
                 NativeBridge.probeTiny(app.native, app.repo.ensureAsset(NPU_TINY_ASSET).path)
             } else {
                 val model = if (config.contains("stemdj_model=roformer")) app.repo.ensureManifest(ROFORMER_MANIFEST).path
-                            else if (config.contains("stemdj_model=6s")) app.repo.ensureModel(Engine.NPU6).path
                             else app.repo.ensureModel(Engine.NPU).path
                 NativeBridge.probeNpu(app.native, model, config)
             }

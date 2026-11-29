@@ -207,20 +207,8 @@ private fun EngineSelector(state: DjUiState, vm: DjViewModel) {
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(12.dp)) {
             Text("分軌引擎", style = MaterialTheme.typography.titleSmall)
-            // Model (4 / 6 stems) x runtime (NPU / ONNX CPU / demucs.cpp).
+            // Runtime for the 4-stem model (6 stems come from the Mac).
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("模型", style = MaterialTheme.typography.labelMedium)
-                for (n in listOf(4, 6)) {
-                    val target = current.withStems(n) ?: Engine.of(1, n)
-                    FilterChip(
-                        selected = current.stems == n, onClick = { target?.let(onSelect) },
-                        enabled = target?.available == true,
-                        label = { Text(if (n == 4) "4 軌" else "6 軌（+吉他、鋼琴）") },
-                    )
-                }
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("執行", style = MaterialTheme.typography.labelMedium)
                 for (rt in listOf(2, 1, 0)) {
                     val e = current.withRuntime(rt)
                     FilterChip(
@@ -229,10 +217,6 @@ private fun EngineSelector(state: DjUiState, vm: DjViewModel) {
                         label = { Text(Engine.of(rt, 4)?.runtimeLabel ?: "") },
                     )
                 }
-            }
-            if (current.stems == 6) {
-                Text("6 軌模型（htdemucs_6s）：吉他還不錯，鋼琴會有不少串音；demucs.cpp 只支援 4 軌。",
-                    style = MaterialTheme.typography.bodySmall)
             }
             if (!Engine.NPU.available) {
                 Text("這支手機不是 Snapdragon，無法使用 NPU。", style = MaterialTheme.typography.bodySmall)

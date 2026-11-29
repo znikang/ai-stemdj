@@ -29,15 +29,12 @@ jobs:
         with:
           gradle-version: 8.11.1
 
-      - name: Download separation models (demucs.cpp ~81 MB, ONNX 4 + 6 stems)
+      - name: Download separation models (demucs.cpp ~81 MB, ONNX htdemucs)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           curl -L --fail --retry 3 -o app/src/main/assets/ggml-model-htdemucs-4s-f16.bin "$MODEL_URL"
           gh release download models -p "htdemucs.part*.onnx" -p htdemucs_parts.txt -p tiny_npu_check.onnx \
-            -D app/src/main/assets --clobber
-          # htdemucs_6s (6 stems: + guitar, piano)
-          gh release download models -p "htdemucs_6s.part*.onnx" -p htdemucs_6s_parts.txt \
             -D app/src/main/assets --clobber
           # BS-RoFormer SW is not bundled any more (its transformer layers don't
           # compile on the phone NPU; ~350 MB). Set BUNDLE_ROFORMER=1 to test it.

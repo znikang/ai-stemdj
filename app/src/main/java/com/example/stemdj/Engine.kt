@@ -4,7 +4,9 @@ import android.content.Context
 import android.os.Build
 
 /**
- * Separation engine = model (htdemucs 4 stems / htdemucs_6s 6 stems) x runtime.
+ * Separation engine on the phone: htdemucs (4 stems) on one of three runtimes.
+ * 6 stems (BS-RoFormer SW) are made on the Mac; htdemucs_6s was dropped
+ * (too much leaks / goes missing).
  * [id] is the native runtime (0 demucs.cpp, 1 ONNX CPU, 2 ONNX + NPU).
  * Split models (*_parts.txt): the NPU compiles each part separately; whole
  * graphs ran out of memory during NPU compilation.
@@ -13,8 +15,7 @@ enum class Engine(val id: Int, val label: String, val modelAsset: String, val di
     NPU(2, "NPU", "htdemucs_parts.txt", "npu"),
     ONNX(1, "ONNX (CPU)", "htdemucs_parts.txt", "onnx"),
     DEMUCS_CPP(0, "demucs.cpp", "ggml-model-htdemucs-4s-f16.bin", "demucscpp"),
-    NPU6(2, "NPU · 6 軌", "htdemucs_6s_parts.txt", "npu6", 6),
-    ONNX6(1, "ONNX (CPU) · 6 軌", "htdemucs_6s_parts.txt", "onnx6", 6);
+    ;
 
     val isNpu: Boolean get() = id == 2
 

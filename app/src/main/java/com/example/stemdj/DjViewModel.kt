@@ -17,7 +17,7 @@ import kotlinx.coroutines.withContext
 
 enum class DeckStatus { Empty, Separating, Loading, Ready, Error }
 
-/** Number of stems of the loaded track (4 for htdemucs, 6 for htdemucs_6s). */
+/** Number of stems of the loaded track (4 for htdemucs; 6 for Mac-made BS-RoFormer stems later). */
 val DeckUi.stems: Int get() = engine?.stems ?: 4
 
 data class DeckUi(
@@ -145,24 +145,13 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
 
                 val tiny = step("檢查 NPU 能不能用（迷你模型）", "迷你模型", NPU_TINY, 3 * 60_000L)
                 if (tiny.startsWith("RESULT npu=1")) {
-                    val base = NPU_CONFIGS[0] + if (eng.stems == 6) ";stemdj_model=6s" else ""
+                    val base = NPU_CONFIGS[0]
                     // Per-part results are slow to get (minutes per part) and only
                     // depend on the model + QNN, so reuse them unless asked not to.
                     // Galaxy Z Fold 8 per-part results from build 32 (15 parts, QNN 2.52), so
                     // the first quick test on that phone skips the 20-minute part scan.
                     if (eng == Engine.NPU && Settings.npuPartResults(app, eng) == null && android.os.Build.MODEL == "SM-F9710" && nParts == 15) {
                         Settings.setNpuPartResults(app, "15:4,5,6,7,8,9,10", eng)
-                    }
-                    // htdemucs_6s has the same layers and the same cut points as htdemucs
-                    // (only the last convolutions are wider), so start from the 4-stem
-                    // results instead of a 1–2 hour scan where the encoder/decoder parts
-                    // each time out. "完整重測" still scans every part.
-                    if (eng.stems == 6 && Settings.npuPartResults(app, eng) == null) {
-                        val four = Settings.npuPartResults(app, Engine.NPU)
-                            ?: if (android.os.Build.MODEL == "SM-F9710") "15:4,5,6,7,8,9,10" else null
-                        if (four != null && four.substringBefore(':').toIntOrNull() == nParts) {
-                            Settings.setNpuPartResults(app, four, eng)
-                        }
                     }
                     val saved = Settings.npuPartResults(app, eng)?.split(":")
                     val okParts = mutableListOf<Int>()

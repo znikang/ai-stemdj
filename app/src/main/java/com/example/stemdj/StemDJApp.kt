@@ -16,6 +16,17 @@ class StemDJApp : Application() {
         repo = StemRepository(this)
         val qnnCache = java.io.File(filesDir, "qnn").apply { mkdirs() }
         NativeBridge.setPaths(native, qnnCache.path, applicationInfo.nativeLibraryDir)
+        if (isMainProcess()) Thread { removeDroppedModels() }.start()
+    }
+
+    /** htdemucs_6s was dropped: free its model copy and the stems it made (~120 MB + per song). */
+    private fun removeDroppedModels() {
+        runCatching {
+            java.io.File(filesDir, "models").listFiles { f -> f.name.startsWith("htdemucs_6s") }?.forEach { it.delete() }
+            java.io.File(filesDir, "stems").listFiles()?.forEach { song ->
+                for (d in listOf("npu6", "onnx6")) java.io.File(song, d).takeIf { it.isDirectory }?.deleteRecursively()
+            }
+        }
     }
 
     private fun isMainProcess(): Boolean =

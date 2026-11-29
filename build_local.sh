@@ -11,8 +11,10 @@ mkdir -p "$A"
 REL=https://github.com/znikang/ai-stemdj/releases/download/models
 get() { [ -s "$A/$1" ] || { echo "下載 $1"; curl -fL --retry 3 -o "$A/$1" "$2"; }; }
 get ggml-model-htdemucs-4s-f16.bin "https://huggingface.co/datasets/Retrobear/demucs.cpp/resolve/main/ggml-model-htdemucs-4s-f16.bin"
-for f in htdemucs_parts.txt htdemucs_6s_parts.txt tiny_npu_check.onnx; do get "$f" "$REL/$f"; done
-for m in htdemucs htdemucs_6s; do
+# htdemucs_6s was dropped (6 stems come from the Mac): don't package old copies
+rm -f "$A"/htdemucs_6s*
+for f in htdemucs_parts.txt tiny_npu_check.onnx; do get "$f" "$REL/$f"; done
+for m in htdemucs; do
   for p in $(grep '^part ' "$A/${m}_parts.txt" | cut -d' ' -f2); do get "$p" "$REL/$p"; done
 done
 export ANDROID_HOME=${ANDROID_HOME:-$HOME/Library/Android/sdk}
