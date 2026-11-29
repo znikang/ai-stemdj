@@ -15,6 +15,8 @@
 #include <vector>
 
 #include "AudioPlayer.h"
+#include "BeatTracker.h"
+#include "WavIO.h"
 #include "DemucsBackend.h"
 #include "OnnxBackend.h"
 #include "Separator.h"
@@ -412,11 +414,48 @@ FN(void, setStemSolo)(JNIEnv*, jobject, jlong h, jint d, jint s, jboolean v) { D
 FN(void, setCrossfader)(JNIEnv*, jobject, jlong h, jfloat x) { N(h)->player.engine()->setCrossfader(x); }
 FN(void, setMasterGain)(JNIEnv*, jobject, jlong h, jfloat g) { N(h)->player.engine()->setMasterGain(g); }
 
-// out = [positionSec, durationSec, isPlaying(0/1), peak, isLoaded(0/1)]
+// out = [positionSec, durationSec, isPlaying(0/1), peak, isLoaded(0/1), bpmNow, syncFactor]
 FN(void, getDeckState)(JNIEnv* env, jobject, jlong h, jint d, jfloatArray out) {
     Deck& dk = DECK(h, d);
-    const jfloat v[5] = {static_cast<jfloat>(dk.positionSeconds()),
+    const jfloat v[7] = {static_cast<jfloat>(dk.positionSeconds()),
                          static_cast<jfloat>(dk.durationSeconds()),
-                         dk.isPlaying() ? 1.0f : 0.0f, dk.peak(), dk.isLoaded() ? 1.0f : 0.0f};
-    env->SetFloatArrayRegion(out, 0, 5, v);
+                         dk.isPlaying() ? 1.0f : 0.0f, dk.peak(), dk.isLoaded() ? 1.0f : 0.0f,
+                         dk.currentBpm(), dk.syncFactor()};
+    env->SetFloatArrayRegion(out, 0, std::min<jsize>(7, env->GetArrayLength(out)), v);
 }
+
+// Beats of a drums stem: [downbeat, bpm, beat1, beat2, ...] (seconds), or null.
+FN(jdoubleArray, analyzeBeats)(JNIEnv* env, jobject, jstring jpath) {
+    const char* p = env->GetStringUTFChars(jpath, nullptr);
+    const std::string path = p ? p : "";
+    if (p) env->ReleaseStringUTFChars(jpath, p);
+    stemdj::AudioBuffer buf;
+    if (!stemdj::readWav(path, buf) || buf.channels.empty()) return nullptr;
+    const int64_t n = buf.frames();
+    std::vector<float> mono(static_cast<size_t>(n), 0.f);
+    const float g = 1.0f / static_cast<float>(buf.channels.size());
+    for (const auto& ch : buf.channels)
+        for (int64_t i = 0; i < n; ++i) mono[i] += g * ch[i];
+    buf.channels.clear();
+    const stemdj::BeatInfo r = stemdj::trackBeats(mono.data(), n, buf.sampleRate);
+    if (r.beats.size() < 4) return nullptr;
+    std::vector<jdouble> v;
+    v.reserve(r.beats.size() + 2);
+    v.push_back(r.downbeat);
+    v.push_back(r.bpm);
+    v.insert(v.end(), r.beats.begin(), r.beats.end());
+    jdoubleArray out = env->NewDoubleArray(static_cast<jsize>(v.size()));
+    if (out) env->SetDoubleArrayRegion(out, 0, static_cast<jsize>(v.size()), v.data());
+    return out;
+}
+
+FN(void, setBeatGrid)(JNIEnv* env, jobject, jlong h, jint d, jdoubleArray jbeats, jint downbeat) {
+    std::vector<double> beats;
+    if (jbeats) {
+        beats.resize(env->GetArrayLength(jbeats));
+        env->GetDoubleArrayRegion(jbeats, 0, static_cast<jsize>(beats.size()), beats.data());
+    }
+    DECK(h, d).setBeatGrid(std::move(beats), downbeat);
+}
+
+FN(void, setSync)(JNIEnv*, jobject, jlong h, jint d, jboolean on) { DECK(h, d).setSync(on); }

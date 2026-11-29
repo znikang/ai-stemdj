@@ -17,6 +17,8 @@
 #include <memory>
 #include <vector>
 
+#include "BeatTracker.h"
+
 namespace stemdj {
 
 constexpr int kMaxStems = 6;  // htdemucs: 4, htdemucs_6s: 6 (+ guitar, piano)
@@ -77,7 +79,10 @@ public:
     void loadTrack(std::unique_ptr<TrackData> track);
     void collectGarbage();
 
-    void setPlaying(bool p) { playing_.store(p); }
+    void setPlaying(bool p) {
+        if (p && !playing_.load()) syncSnap_.store(true);  // SYNC: line up on the first beat
+        playing_.store(p);
+    }
     void seekSeconds(double s) { seekRequest_.store(s < 0 ? 0 : s); }
     void setRate(float r) { rate_.store(r < 0.25f ? 0.25f : (r > 4.f ? 4.f : r)); }
     void setGain(float g) { gain_.store(g < 0 ? 0 : g); }
@@ -91,6 +96,18 @@ public:
     void setScratchVelocity(float v) { scratchVel_.store(v < -8.f ? -8.f : (v > 8.f ? 8.f : v)); }
     // Pitch bend (jog edge): temporary tempo multiplier on top of the rate.
     void setBend(float b) { bend_.store(b < 0.5f ? 0.5f : (b > 1.5f ? 1.5f : b)); }
+    // Beats of the loaded track (from trackBeats on its drums). Cleared by loadTrack.
+    void setBeatGrid(std::vector<double> beats, int downbeat);
+    // SYNC: follow the other deck's tempo and beat (the engine adjusts this deck).
+    void setSync(bool on) {
+        if (on && !sync_.load()) syncSnap_.store(true);
+        sync_.store(on);
+    }
+    bool sync() const { return sync_.load(); }
+    // Tempo heard now (beats per minute, with rate, bend and SYNC), 0 without beats.
+    float currentBpm() const { return bpmNow_.load(); }
+    // Extra speed factor SYNC applies on top of the rate (1 = none).
+    float syncFactor() const { return syncMulShown_.load(); }
     void setStemGain(int stem, float g);
     void setStemMute(int stem, bool m);
     void setStemSolo(int stem, bool s);
@@ -105,6 +122,20 @@ public:
     // Adds (does not overwrite) into outL/outR.
     void render(float* outL, float* outR, int frames);
 
+    // What SYNC needs to know about a deck (audio thread, before render()).
+    struct BeatState {
+        bool ok = false;        // loaded and has beats
+        bool playing = false;
+        double posSec = 0;      // heard position, track seconds
+        double phase = 0;       // fractional beat index
+        double period = 0.5;    // track seconds per beat here
+        double baseRate = 1;    // rate * bend (without SYNC)
+        double effRate = 1;     // rate actually played
+    };
+    BeatState beatState() const;
+    // SYNC result for the next block: speed factor, and an optional jump (track s).
+    void applySync(double factor, double seekSec);
+
 private:
     struct Stretcher;  // Signalsmith Stretch + its buffers (StemEngine.cpp)
 
@@ -114,7 +145,8 @@ private:
     void renderKeylock(float* outL, float* outR, int frames, const float* targets, bool playing,
                        float& blockPeak);
     void renderScratch(float* outL, float* outR, int frames, const float* targets, float& blockPeak);
-    float effectiveRate() const { return rate_.load(std::memory_order_relaxed) * bend_.load(std::memory_order_relaxed); }
+    float baseRate() const { return rate_.load(std::memory_order_relaxed) * bend_.load(std::memory_order_relaxed); }
+    float effectiveRate() const { return baseRate() * syncMul_; }
     // Mixes `count` track frames from readPos_ (1x speed) into inL/inR, zero past the end.
     void mixInput(float* inL, float* inR, int count, const float* targets);
     double heardPos() const;  // track frame that is audible now (keylock adds latency)
@@ -137,6 +169,12 @@ private:
     std::atomic<double> positionSec_{0.0};
     std::atomic<double> durationSec_{0.0};
     std::atomic<float> peak_{0.0f};
+    std::atomic<const BeatGrid*> grid_{nullptr};
+    std::vector<std::unique_ptr<BeatGrid>> grids_;  // control thread; kept alive for the audio thread
+    std::atomic<bool> sync_{false};
+    std::atomic<bool> syncSnap_{false};
+    std::atomic<float> bpmNow_{0.0f};
+    std::atomic<float> syncMulShown_{1.0f};
 
     // audio-thread only
     TrackData* current_ = nullptr;
@@ -153,6 +191,10 @@ private:
     double curScratchVel_ = 0.0;  // smoothed
     float scratchCoef_ = 0.01f;   // ~8 ms smoothing of the hand's speed
     double stretchLead_ = 0;      // input frames fed ahead of what is heard (stretcher pre-roll)
+    float syncMul_ = 1.0f;        // SYNC speed factor (smoothed)
+    float syncTarget_ = 1.0f;
+
+    friend class StemEngine;
 };
 
 class StemEngine {
@@ -180,9 +222,12 @@ private:
     std::atomic<float> crossfader_{0.5f};
     std::atomic<float> master_{0.8f};
     float smoothCoef_ = 0.01f;
+    double outputRate_ = 48000.0;
     float curXA_ = 0.70710678f, curXB_ = 0.70710678f, curMaster_ = 0.8f;
     std::array<std::array<float, kBlock>, kNumDecks> bufL_{}, bufR_{};
     std::array<float, kBlock> tmpL_{}, tmpR_{};
+
+    void updateSync(double blockSeconds);
 };
 
 }  // namespace stemdj

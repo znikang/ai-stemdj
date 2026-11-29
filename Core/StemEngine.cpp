@@ -72,8 +72,36 @@ void Deck::prepare(double outputSampleRate) {
     stretchPrimed_ = false;
 }
 
+void Deck::setBeatGrid(std::vector<double> beats, int downbeat) {
+    auto g = std::make_unique<BeatGrid>();
+    g->t = std::move(beats);
+    g->downbeat = downbeat;
+    grid_.store(g->valid() ? g.get() : nullptr, std::memory_order_release);
+    grids_.push_back(std::move(g));  // freed with the deck: a few KB per song
+}
+
+Deck::BeatState Deck::beatState() const {
+    BeatState b;
+    const BeatGrid* g = grid_.load(std::memory_order_acquire);
+    if (!current_ || !g) return b;
+    b.ok = true;
+    b.playing = playing_.load(std::memory_order_relaxed) && !scratching_.load(std::memory_order_relaxed);
+    b.posSec = heardPos() / current_->sampleRate;
+    b.phase = g->phaseAt(b.posSec);
+    b.period = g->periodAt(b.posSec);
+    b.baseRate = baseRate();
+    b.effRate = effectiveRate();
+    return b;
+}
+
+void Deck::applySync(double factor, double seekSec) {
+    syncTarget_ = static_cast<float>(factor);
+    if (seekSec >= 0) seekRequest_.store(seekSec, std::memory_order_release);
+}
+
 void Deck::loadTrack(std::unique_ptr<TrackData> track) {
     if (!track) return;
+    grid_.store(nullptr);
     track->numStems = std::clamp(track->numStems, 1, kMaxStems);
     if (track->length < 2 || track->sampleRate <= 0) return;
     for (int s = 0; s < track->numStems; ++s) {
@@ -154,6 +182,10 @@ void Deck::render(float* outL, float* outR, int frames) {
         readPos_ = std::min(seek * tr.sampleRate, static_cast<double>(last));
         stretchPrimed_ = false;
     }
+
+    // SYNC factor: glide to the target over a few blocks (no zipper noise).
+    syncMul_ += (syncTarget_ - syncMul_) * 0.25f;
+    syncMulShown_.store(syncMul_, std::memory_order_relaxed);
 
     const bool playing = playing_.load(std::memory_order_relaxed);
     if (scratching) {
@@ -381,6 +413,7 @@ void Deck::renderKeylock(float* outL, float* outR, int frames, const float* targ
 StemEngine::StemEngine(double outputSampleRate) { setOutputSampleRate(outputSampleRate); }
 
 void StemEngine::setOutputSampleRate(double outputSampleRate) {
+    outputRate_ = outputSampleRate > 0 ? outputSampleRate : 48000.0;
     for (auto& d : decks_) d.prepare(outputSampleRate);
     smoothCoef_ = smoothingCoef(outputSampleRate > 0 ? outputSampleRate : 48000.0);
 }
@@ -389,10 +422,75 @@ void StemEngine::collectGarbage() {
     for (auto& d : decks_) d.collectGarbage();
 }
 
+// SYNC. The follower (deck with sync on) matches the other deck's tempo:
+//   its speed = other's beats per second * own seconds per beat,
+// and stays on the beat: the phase difference (in beats) is pulled to zero
+// over ~1 s with at most 3 % extra speed (keylock keeps the pitch). Tracks
+// detected at half / double tempo (e.g. 87 vs 174) are matched beat to 2 beats.
+// Starting play or pressing SYNC jumps straight onto the beat instead.
+void StemEngine::updateSync(double blockSeconds) {
+    (void)blockSeconds;
+    for (int f = 0; f < kNumDecks; ++f) {
+        Deck& F = decks_[f];
+        if (!F.sync_.load(std::memory_order_relaxed)) {
+            F.syncTarget_ = 1.0f;
+            continue;
+        }
+        Deck& M = decks_[1 - f];
+        const Deck::BeatState fs = F.beatState();
+        const Deck::BeatState ms = M.beatState();
+        // Two decks on SYNC: deck A leads.
+        const bool otherLeads = !(M.sync_.load(std::memory_order_relaxed) && f == 0);
+        if (!fs.ok || !ms.ok || !otherLeads || fs.period <= 0 || ms.period <= 0 || fs.baseRate <= 0) {
+            F.syncTarget_ = 1.0f;
+            continue;
+        }
+        // The leader's rate without any SYNC of its own.
+        const double tempoM = ms.effRate / ms.period;  // leader beats per real second
+        // q = leader beats per follower beat (0.5, 1 or 2), whichever needs the least change.
+        double q = 1, bestDev = 1e9;
+        for (double cand : {0.5, 1.0, 2.0}) {
+            const double r = tempoM * fs.period / cand / fs.baseRate;
+            const double dev = std::fabs(std::log(r));
+            if (dev < bestDev) { bestDev = dev; q = cand; }
+        }
+        const double ratio = tempoM * fs.period / q / fs.baseRate;
+        if (!std::isfinite(ratio) || ratio < 0.5 || ratio > 2.0) {
+            F.syncTarget_ = 1.0f;
+            continue;
+        }
+        if (!ms.playing) {
+            // Nothing to line up with yet: tempo only, jump when both play.
+            F.applySync(ratio, -1);
+            continue;
+        }
+        double e = fs.phase * q - ms.phase;  // follower ahead > 0 (leader beats)
+        e -= std::round(e);
+        if (!fs.playing) {
+            F.applySync(ratio, -1);
+            continue;
+        }
+        if (F.syncSnap_.exchange(false, std::memory_order_acq_rel) && std::fabs(e) > 0.02) {
+            double target = fs.posSec - e / q * fs.period;  // follower track seconds
+            if (target < 0) target += fs.period / q;             // one leader beat later instead
+            F.applySync(ratio, std::max(0.0, target));
+            continue;
+        }
+        const double tau = 1.0;  // seconds to pull the phase in
+        const double delta = std::clamp(-e / (tempoM * tau), -0.03, 0.03);
+        F.applySync(ratio * (1.0 + delta), -1);
+    }
+    for (auto& d : decks_) {
+        const Deck::BeatState s = d.beatState();
+        d.bpmNow_.store(s.ok ? static_cast<float>(60.0 / s.period * s.effRate) : 0.0f, std::memory_order_relaxed);
+    }
+}
+
 void StemEngine::render(float* outL, float* outR, int frames) {
     int done = 0;
     while (done < frames) {
         const int n = std::min(kBlock, frames - done);
+        updateSync(n / outputRate_);
         for (int d = 0; d < kNumDecks; ++d) {
             std::fill_n(bufL_[d].data(), n, 0.0f);
             std::fill_n(bufR_[d].data(), n, 0.0f);

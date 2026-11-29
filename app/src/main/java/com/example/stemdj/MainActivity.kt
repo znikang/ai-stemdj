@@ -668,14 +668,17 @@ private fun DeckControls(i: Int, d: DeckUi, vm: DjViewModel) {
     var range by remember { mutableStateOf(0.08f) }
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
         Text(
-            "Tempo ${String.format(Locale.US, "%+.1f", (d.tempo - 1f) * 100)}%",
+            (if (d.bpm > 0) String.format(Locale.US, "%.1f BPM  ", d.bpm) else "") +
+                "Tempo ${String.format(Locale.US, "%+.1f", (d.tempo - 1f) * 100)}%",
             style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f),
         )
-        FilterChip(
-            selected = d.keylock, onClick = { vm.setKeylock(i, !d.keylock) },
-            label = { Text("Keylock") },
-        )
         TextButton(onClick = { vm.setTempo(i, 1f) }) { Text("歸零") }
+    }
+    Row(Modifier.fillMaxWidth().height(44.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        ToggleBox("Keylock", d.keylock, Modifier.weight(1f)) { vm.setKeylock(i, !d.keylock) }
+        ToggleBox(if (d.beats.isEmpty()) "SYNC（分析拍點中）" else "SYNC 對拍", d.sync, Modifier.weight(1f), accent = DECK_ACCENT[i]) {
+            if (d.beats.isNotEmpty()) vm.setSync(i, !d.sync)
+        }
     }
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
         Text(if (d.keylock) "變速不變調" else "黑膠式變速（音高跟著變）",

@@ -571,6 +571,119 @@ static void testBeatTracker() {
     CHECK(trackBeats(quiet.data(), static_cast<int64_t>(quiet.size()), 44100).beats.empty());
 }
 
+
+static std::vector<double> evenGrid(double bpm, double offset, double secs) {
+    std::vector<double> g;
+    for (double t = offset; t < secs; t += 60.0 / bpm) g.push_back(t);
+    return g;
+}
+
+// Beat error of deck b against deck a (ms), both on even grids.
+static double beatOffsetMs(const Deck& a, double bpmA, double offA, const Deck& b, double bpmB, double offB) {
+    const double pa = (a.positionSeconds() - offA) * bpmA / 60.0;
+    const double pb = (b.positionSeconds() - offB) * bpmB / 60.0;
+    double e = pb - pa;
+    e -= std::round(e);
+    return e * 60.0 / bpmA * 1000.0;  // in A's (= heard) time
+}
+
+static void testSync() {
+    std::puts("sync");
+    for (bool keylock : {false, true}) {
+        const double sr = 48000;
+        StemEngine e(sr);
+        e.setMasterGain(1.0f);
+        std::vector<float> L, R;
+        Deck& a = e.deck(0);
+        Deck& b = e.deck(1);
+        a.loadTrack(makeSineTrack(44100, 30.0));
+        b.loadTrack(makeSineTrack(44100, 30.0));
+        renderSeconds(e, sr, 0.02, L, R);
+        a.setBeatGrid(evenGrid(128, 0.10, 30), 0);
+        b.setBeatGrid(evenGrid(120, 0.37, 30), 0);
+        a.setKeylock(keylock);
+        b.setKeylock(keylock);
+        a.setPlaying(true);
+        renderSeconds(e, sr, 1.0, L, R);
+        // B: SYNC on, then start at an arbitrary place.
+        b.setSync(true);
+        b.seekSeconds(3.21);
+        renderSeconds(e, sr, 0.1, L, R);
+        b.setPlaying(true);
+        renderSeconds(e, sr, 0.5, L, R);
+        const double first = beatOffsetMs(a, 128, 0.10, b, 120, 0.37);
+        renderSeconds(e, sr, 5.0, L, R);
+        const double later = beatOffsetMs(a, 128, 0.10, b, 120, 0.37);
+        std::printf("  keylock %d: bpm A %.2f B %.2f  offset after start %+.1f ms, after 5 s %+.1f ms\n",
+                    keylock, a.currentBpm(), b.currentBpm(), first, later);
+        CHECK(std::fabs(b.currentBpm() - 128.0f) < 0.5f);
+        CHECK(std::fabs(first) < 15.0);
+        CHECK(std::fabs(later) < 10.0);
+
+        // Leader speeds up: follower follows.
+        a.setRate(1.04f);
+        renderSeconds(e, sr, 4.0, L, R);
+        const double afterChange = beatOffsetMs(a, 128, 0.10, b, 120, 0.37);
+        std::printf("  leader at 1.04x: B %.2f bpm, offset %+.1f ms\n", b.currentBpm(), afterChange);
+        CHECK(std::fabs(b.currentBpm() - 128.0f * 1.04f) < 0.6f);
+        CHECK(std::fabs(afterChange) < 10.0);
+
+        // SYNC off: back to the plain rate.
+        b.setSync(false);
+        renderSeconds(e, sr, 0.2, L, R);
+        CHECK(std::fabs(b.syncFactor() - 1.0f) < 1e-3f);
+    }
+    // Live follower: its own tempo drifts 116 -> 126 BPM; SYNC keeps it on A's beat.
+    {
+        const double sr = 48000;
+        StemEngine e(sr);
+        std::vector<float> L, R;
+        Deck& a = e.deck(0);
+        Deck& b = e.deck(1);
+        a.loadTrack(makeSineTrack(44100, 30.0));
+        b.loadTrack(makeSineTrack(44100, 30.0));
+        renderSeconds(e, sr, 0.02, L, R);
+        a.setBeatGrid(evenGrid(124, 0.0, 30), 0);
+        std::vector<double> drift;
+        for (double t = 0.3; t < 30; t += 60.0 / (116 + 10 * t / 30)) drift.push_back(t);
+        b.setBeatGrid(drift, 0);
+        b.setKeylock(true);
+        a.setPlaying(true);
+        b.setSync(true);
+        b.setPlaying(true);
+        double worst = 0;
+        for (int k = 0; k < 20; ++k) {
+            renderSeconds(e, sr, 0.5, L, R);
+            if (k < 2) continue;
+            BeatGrid g{drift, 0};
+            double ph = g.phaseAt(b.positionSeconds()) - a.positionSeconds() * 124 / 60.0;
+            ph -= std::round(ph);
+            worst = std::max(worst, std::fabs(ph) * 60.0 / 124 * 1000);
+        }
+        std::printf("  drifting follower: worst offset %.1f ms\n", worst);
+        CHECK(worst < 15.0);
+    }
+    // Half tempo: 87 vs 174 locks beat-to-2-beats instead of doubling the speed.
+    {
+        const double sr = 48000;
+        StemEngine e(sr);
+        std::vector<float> L, R;
+        Deck& a = e.deck(0);
+        Deck& b = e.deck(1);
+        a.loadTrack(makeSineTrack(44100, 20.0));
+        b.loadTrack(makeSineTrack(44100, 20.0));
+        renderSeconds(e, sr, 0.02, L, R);
+        a.setBeatGrid(evenGrid(174, 0.0, 20), 0);
+        b.setBeatGrid(evenGrid(86, 0.2, 20), 0);
+        a.setPlaying(true);
+        b.setSync(true);
+        b.setPlaying(true);
+        renderSeconds(e, sr, 3.0, L, R);
+        std::printf("  174 vs 86: B %.2f bpm (factor %.3f)\n", b.currentBpm(), b.syncFactor());
+        CHECK(std::fabs(b.syncFactor() - 87.0f / 86.0f) < 0.02f);
+    }
+}
+
 static void testThreadStress() {
     std::puts("thread stress");
     StemEngine e(48000);
@@ -597,6 +710,9 @@ static void testThreadStress() {
         e.deck(d).setScratch(rng() % 3 == 0);
         e.deck(d).setScratchVelocity((static_cast<int>(rng() % 200) - 100) / 25.0f);
         e.deck(d).setBend(0.9f + (rng() % 20) / 100.0f);
+        if (i % 5 == 0) e.deck(d).setBeatGrid(evenGrid(100 + rng() % 60, 0.0, 1.0), 0);
+        e.deck(d).setSync(rng() % 2);
+        (void)e.deck(d).currentBpm();
         e.setCrossfader((rng() % 100) / 100.0f);
         (void)e.deck(d).positionSeconds();
         (void)e.deck(d).peak();
@@ -611,6 +727,7 @@ static void testThreadStress() {
 
 int main() {
     testBeatTracker();
+    testSync();
     testEngineBasics();
     testNoClicks();
     testKeylock();

@@ -57,7 +57,14 @@ object NativeBridge {
     external fun setMasterGain(handle: Long, gain: Float)
 
     /** Fills out = [positionSec, durationSec, playing 0/1, peak, loaded 0/1]. */
+    /** out = [positionSec, durationSec, playing, peak, loaded, bpmNow, syncFactor] */
     external fun getDeckState(handle: Long, deck: Int, out: FloatArray)
+
+    /** Beats of a drums stem WAV: [downbeat, bpm, beat seconds…], or null. Slow (~1 s): background thread. */
+    external fun analyzeBeats(path: String): DoubleArray?
+    external fun setBeatGrid(handle: Long, deck: Int, beats: DoubleArray, downbeat: Int)
+    /** SYNC: this deck follows the other deck's tempo and beat. */
+    external fun setSync(handle: Long, deck: Int, on: Boolean)
 
     // MP3 export (LAME): open, feed interleaved stereo 16-bit chunks, finish, close.
     external fun mp3Open(sampleRate: Int, kbps: Int): Long

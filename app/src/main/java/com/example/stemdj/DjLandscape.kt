@@ -147,8 +147,13 @@ private fun androidx.compose.foundation.layout.ColumnScope.ReadyDeck(i: Int, d: 
             // Tempo (outer edge, under the thumb). Tap the readout to go back to 0 %.
             Column(Modifier.width(64.dp).fillMaxHeight(), horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Box(Modifier.fillMaxWidth().height(32.dp).clickable { vm.setTempo(i, 1f) }, contentAlignment = Alignment.Center) {
-                    Text(String.format(Locale.US, "%+.1f%%", (d.tempo - 1f) * 100), style = MaterialTheme.typography.titleSmall)
+                Column(Modifier.fillMaxWidth().height(44.dp).clickable { vm.setTempo(i, 1f) },
+                    horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+                    // Tempo heard now (BPM) and the fader offset.
+                    Text(if (d.bpm > 0) String.format(Locale.US, "%.1f", d.bpm) else "—", style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold)
+                    Text(String.format(Locale.US, "%+.1f%%", (d.tempo - 1f) * 100), style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 // CDJ convention: towards you (down) = faster.
                 VerticalFader(
@@ -177,8 +182,12 @@ private fun androidx.compose.foundation.layout.ColumnScope.ReadyDeck(i: Int, d: 
                     JogWheel(i, d, vm, scratchMode, Modifier.aspectRatio(1f, matchHeightConstraintsFirst = true))
                 }
                 Row(Modifier.fillMaxWidth().height(44.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    ToggleBox(if (scratchMode) "轉盤：刮盤" else "轉盤：微調", scratchMode, Modifier.weight(1f)) { scratchMode = !scratchMode }
+                    ToggleBox(if (scratchMode) "刮盤" else "微調", scratchMode, Modifier.weight(1f)) { scratchMode = !scratchMode }
                     ToggleBox("Keylock", d.keylock, Modifier.weight(1f)) { vm.setKeylock(i, !d.keylock) }
+                    // SYNC: follow the other deck's tempo and beat (needs the beat grid).
+                    ToggleBox(if (d.beats.isEmpty()) "SYNC…" else "SYNC", d.sync, Modifier.weight(1f), accent = DECK_ACCENT[i]) {
+                        if (d.beats.isNotEmpty()) vm.setSync(i, !d.sync)
+                    }
                 }
             }
         },
@@ -207,19 +216,20 @@ private fun androidx.compose.foundation.layout.ColumnScope.ReadyDeck(i: Int, d: 
 
 /** Big on/off box (the Material chips are only 32 dp tall). */
 @Composable
-internal fun ToggleBox(label: String, on: Boolean, modifier: Modifier, onClick: () -> Unit) {
+internal fun ToggleBox(label: String, on: Boolean, modifier: Modifier, accent: Color? = null, onClick: () -> Unit) {
     val shape = RoundedCornerShape(12.dp)
     Box(
         modifier
             .fillMaxHeight()
             .clip(shape)
-            .background(if (on) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent)
+            .background(if (on) accent ?: MaterialTheme.colorScheme.secondaryContainer else Color.Transparent)
             .border(1.dp, if (on) Color.Transparent else MaterialTheme.colorScheme.outline, shape)
             .clickable(onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         Text(label, maxLines = 1, softWrap = false, style = MaterialTheme.typography.labelLarge,
-            color = if (on) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant)
+            color = if (on) (if (accent != null) Color(0xFF0F1115) else MaterialTheme.colorScheme.onSecondaryContainer)
+                    else MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
@@ -273,6 +283,17 @@ internal fun SeekBar(d: DeckUi, accent: Color, onSeek: (Float) -> Unit, modifier
         val top = (size.height - barH) / 2f
         drawRoundRect(Color(0xFF2C313B), topLeft = Offset(0f, top), size = Size(size.width, barH), cornerRadius = CornerRadius(barH / 2, barH / 2))
         drawRoundRect(accent.copy(alpha = 0.8f), topLeft = Offset(0f, top), size = Size(size.width * f, barH), cornerRadius = CornerRadius(barH / 2, barH / 2))
+        // Bar lines from the beat grid (every 4 beats; brighter every 16).
+        if (d.duration > 0 && d.beats.isNotEmpty()) {
+            var k = d.downbeat
+            while (k < d.beats.size) {
+                val x = size.width * (d.beats[k] / d.duration).toFloat()
+                val phrase = ((k - d.downbeat) / 4) % 4 == 0
+                drawRect(Color.White.copy(alpha = if (phrase) 0.35f else 0.12f), topLeft = Offset(x, top - 3f),
+                    size = Size(if (phrase) 2f else 1f, barH + 6f))
+                k += 4
+            }
+        }
         drawRect(Color.White, topLeft = Offset(size.width * f - 2f, 0f), size = Size(4f, size.height))
         // CUE point
         if (d.duration > 0 && d.cue > 0f) {

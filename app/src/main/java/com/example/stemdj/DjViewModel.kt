@@ -41,6 +41,11 @@ data class DeckUi(
     val tempo: Float = 1f,
     val keylock: Boolean = true,
     val cue: Float = 0f,              // CUE point, seconds
+    val beats: List<Double> = emptyList(),  // beat grid (seconds), from the drums
+    val downbeat: Int = 0,            // first beat that starts a bar
+    val trackBpm: Float = 0f,         // average tempo of the song at 1x
+    val bpm: Float = 0f,              // tempo heard now
+    val sync: Boolean = false,        // SYNC on: follows the other deck
     val tags: SongTags? = null,       // title/artist used for the lyrics search
     val lyrics: SongLyrics? = null,
     val lyricsStatus: String = "",    // "搜尋歌詞中…", "找不到歌詞", errors; "" when lyrics are shown
@@ -77,12 +82,19 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
         for (d in 0..1) NativeBridge.setKeylock(h, d, _state.value.decks[d].keylock)
         // Poll playback state ~30x/s. Cheap: one JNI call per deck.
         viewModelScope.launch {
-            val buf = FloatArray(5)
+            val buf = FloatArray(7)
             var tick = 0
             while (isActive) {
                 for (d in 0..1) {
                     NativeBridge.getDeckState(h, d, buf)
-                    updateDeck(d) { it.copy(position = buf[0], duration = buf[1], playing = buf[2] > 0.5f, peak = buf[3]) }
+                    updateDeck(d) { it.copy(position = buf[0], duration = buf[1], playing = buf[2] > 0.5f, peak = buf[3], bpm = buf[5]) }
+                    // SYNC moved the speed: move the tempo fader there, so it shows what plays.
+                    val dk = _state.value.decks[d]
+                    if (tick % 15 == 0 && dk.sync && kotlin.math.abs(buf[6] - 1f) > 0.004f) {
+                        val r = (dk.tempo * buf[6]).coerceIn(0.5f, 1.5f)
+                        NativeBridge.setRate(h, d, r)
+                        updateDeck(d) { it.copy(tempo = r) }
+                    }
                 }
                 if (++tick % 30 == 0) NativeBridge.collectGarbage(h)
                 delay(33)
@@ -602,6 +614,51 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
         updateDeck(deck) { if (it.key == key) f(it) else it }
     }
 
+    /** Beat grid from the drums stem (cached as beats.json next to the stems). */
+    private fun loadBeats(deck: Int, key: String, engine: Engine) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val dir = repo.stemDir(key, engine)
+            val cache = java.io.File(dir, "beats.json")
+            var downbeat = 0
+            var bpm = 0f
+            var beats: DoubleArray? = null
+            runCatching {
+                val o = org.json.JSONObject(cache.readText())
+                val a = o.getJSONArray("beats")
+                beats = DoubleArray(a.length()) { a.getDouble(it) }
+                downbeat = o.optInt("downbeat")
+                bpm = o.optDouble("bpm").toFloat()
+            }
+            if (beats == null) {
+                val drums = repo.stemFiles(key, engine).firstOrNull() ?: return@launch
+                val r = NativeBridge.analyzeBeats(drums.path) ?: return@launch
+                downbeat = r[0].toInt()
+                bpm = r[1].toFloat()
+                beats = r.copyOfRange(2, r.size)
+                runCatching {
+                    cache.writeText(org.json.JSONObject().put("downbeat", downbeat).put("bpm", bpm.toDouble())
+                        .put("beats", org.json.JSONArray(beats!!.map { Math.round(it * 10000) / 10000.0 })).toString())
+                }
+            }
+            val b = beats ?: return@launch
+            val now = _state.value.decks[deck]
+            if (now.key != key || now.engine != engine) return@launch
+            NativeBridge.setBeatGrid(h, deck, b, downbeat)
+            updateDeck(deck) { it.copy(beats = b.toList(), downbeat = downbeat, trackBpm = bpm) }
+        }
+    }
+
+    /** SYNC on / off. Only one deck follows: turning it on here turns it off on the other. */
+    fun setSync(deck: Int, on: Boolean) {
+        if (on) {
+            val other = 1 - deck
+            NativeBridge.setSync(h, other, false)
+            updateDeck(other) { it.copy(sync = false) }
+        }
+        NativeBridge.setSync(h, deck, on)
+        updateDeck(deck) { it.copy(sync = on) }
+    }
+
     private fun loadDeck(deck: Int, key: String, engine: Engine, sepSeconds: Float?) {
         updateDeck(deck) { it.copy(status = DeckStatus.Loading, stage = "載入 stems", sepSeconds = sepSeconds) }
         viewModelScope.launch(Dispatchers.IO) {
@@ -621,9 +678,12 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
                     NativeBridge.setStemSolo(h, deck, s, false)
                 }
                 NativeBridge.setRate(h, deck, 1f)
+                NativeBridge.setSync(h, deck, false)
                 updateDeck(deck) {
-                    it.copy(status = DeckStatus.Ready, muted = List(6) { false }, solo = List(6) { false }, tempo = 1f)
+                    it.copy(status = DeckStatus.Ready, muted = List(6) { false }, solo = List(6) { false }, tempo = 1f,
+                        sync = false, beats = emptyList(), trackBpm = 0f, bpm = 0f)
                 }
+                loadBeats(deck, key, engine)
             } else {
                 updateDeck(deck) { it.copy(status = DeckStatus.Error, error = err) }
             }
@@ -717,7 +777,12 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
         updateDeck(deck) { it.copy(keylock = on) }
     }
 
+    /** Tempo fader / reset / range: the hand takes over, SYNC goes off. */
     fun setTempo(deck: Int, t: Float) {
+        if (_state.value.decks[deck].sync) {
+            NativeBridge.setSync(h, deck, false)
+            updateDeck(deck) { it.copy(sync = false) }
+        }
         NativeBridge.setRate(h, deck, t)
         updateDeck(deck) { it.copy(tempo = t) }
     }
