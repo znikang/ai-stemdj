@@ -99,9 +99,94 @@ void Deck::applySync(double factor, double seekSec) {
     if (seekSec >= 0) seekRequest_.store(seekSec, std::memory_order_release);
 }
 
+void Deck::setLoop(double startSec, double endSec) {
+    const uint32_t g = loopGen_.load(std::memory_order_relaxed);
+    loopGen_.store(g + 1);  // odd: writing (all seq_cst: a simple, correct seqlock)
+    loopReqS_.store(startSec);
+    loopReqE_.store(endSec);
+    loopGen_.store(g + 2);
+}
+
+bool Deck::loopBeats(double beats) {
+    const BeatGrid* g = grid_.load(std::memory_order_acquire);
+    if (!g || beats <= 0) return false;
+    double startBeat;
+    const double ls = loopShownS_.load(std::memory_order_relaxed);
+    if (ls >= 0) startBeat = std::round(g->phaseAt(ls));  // resize the loop that plays
+    else startBeat = std::round(g->phaseAt(positionSec_.load(std::memory_order_relaxed)));
+    const double s = g->timeAt(startBeat), e = g->timeAt(startBeat + beats);
+    if (!(e > s)) return false;
+    setLoop(std::max(0.0, s), e);
+    return true;
+}
+
+void Deck::pollLoop(bool userSeek) {
+    if (!current_) return;
+    bool fresh = false;  // a loop set together with a jump keeps the loop
+    const uint32_t g1 = loopGen_.load();
+    if (g1 != loopSeen_ && !(g1 & 1u)) {
+        const double s = loopReqS_.load();
+        const double e = loopReqE_.load();
+        if (loopGen_.load() == g1) {
+            loopSeen_ = g1;
+            fresh = true;
+            const double sr = current_->sampleRate;
+            const double last = static_cast<double>(current_->length - 2);
+            loopOn_ = e > s && s * sr < last;
+            if (loopOn_) {
+                loopS_ = s * sr;
+                loopE_ = std::min(e * sr, last);
+                const double len = loopE_ - loopS_;
+                const double hp = heardPos();
+                if (hp >= loopE_) {  // already past it: jump in, same place in the bar
+                    readPos_ = loopS_ + std::fmod(hp - loopS_, len);
+                    stretchPrimed_ = false;
+                } else if (stretchOn_ && stretchPrimed_ && readPos_ >= loopE_) {
+                    readPos_ = hp;  // keylock fed past the end already: feed again from what is heard
+                    stretchPrimed_ = false;
+                }
+            }
+            xfLeft_ = 0;
+        }
+    }
+    if (loopOn_ && userSeek && !fresh) {
+        const double p = readPos_;
+        if (p < loopS_ || p >= loopE_) loopOn_ = false;  // jumped out
+    } else if (loopOn_ && readPos_ >= loopE_ && !stretchOn_) {
+        readPos_ = loopS_ + std::fmod(readPos_ - loopS_, loopE_ - loopS_);  // e.g. SYNC jumped past the end
+    }
+    const double sr = current_->sampleRate;
+    loopShownS_.store(loopOn_ ? loopS_ / sr : -1.0, std::memory_order_relaxed);
+    loopShownE_.store(loopOn_ ? loopE_ / sr : -1.0, std::memory_order_relaxed);
+}
+
+void Deck::advance(double& pos, double step) {
+    const double before = pos;
+    pos += step;
+    if (loopOn_ && before < loopE_ && pos >= loopE_) {
+        xfPos_ = pos;  // keep the tail going for a moment: no click at the wrap
+        xfLeft_ = kLoopXfade;
+        pos -= loopE_ - loopS_;
+    }
+}
+
+void Deck::frameAt(double pos, float& l, float& r) const {
+    const TrackData& tr = *current_;
+    l = r = 0.0f;
+    if (pos < 0 || pos >= static_cast<double>(tr.length - 1)) return;
+    const int64_t idx = static_cast<int64_t>(pos);
+    const float frac = static_cast<float>(pos - static_cast<double>(idx));
+    for (int s = 0; s < tr.numStems; ++s) {
+        const int16_t* p = tr.pcm[s].data() + 2 * idx;
+        l += curStemGain_[s] * (static_cast<float>(p[0]) + frac * static_cast<float>(p[2] - p[0]));
+        r += curStemGain_[s] * (static_cast<float>(p[1]) + frac * static_cast<float>(p[3] - p[1]));
+    }
+}
+
 void Deck::loadTrack(std::unique_ptr<TrackData> track) {
     if (!track) return;
     grid_.store(nullptr);
+    clearLoop();
     track->numStems = std::clamp(track->numStems, 1, kMaxStems);
     if (track->length < 2 || track->sampleRate <= 0) return;
     for (int s = 0; s < track->numStems; ++s) {
@@ -178,10 +263,13 @@ void Deck::render(float* outL, float* outR, int frames) {
 
     // 3. Seek.
     const double seek = seekRequest_.exchange(-1.0, std::memory_order_acq_rel);
+    const bool userSeek = seek >= 0.0 && userSeek_.exchange(false, std::memory_order_acq_rel);
     if (seek >= 0.0) {
         readPos_ = std::min(seek * tr.sampleRate, static_cast<double>(last));
         stretchPrimed_ = false;
+        xfLeft_ = 0;
     }
+    pollLoop(userSeek);
 
     // SYNC factor: glide to the target over a few blocks (no zipper noise).
     syncMul_ += (syncTarget_ - syncMul_) * 0.25f;
@@ -237,6 +325,8 @@ double Deck::heardPos() const {
         // fed input not yet heard: the stretcher's pre-roll plus the FIFO (at the playback rate)
         const Stretcher& st = *st_;
         p -= stretchLead_ + (st.fifoCount - st.fifoPos) * effectiveRate();
+        // The feed wrapped at the loop end but what is heard hasn't yet.
+        if (loopOn_ && p < loopS_ && readPos_ >= loopS_ && readPos_ < loopE_) p += loopE_ - loopS_;
     }
     return std::clamp(p, 0.0, static_cast<double>(current_->length - 1));
 }
@@ -257,18 +347,18 @@ void Deck::renderVarispeed(float* outL, float* outR, int frames, const float* ta
             playing_.store(false, std::memory_order_relaxed);
             break;
         }
-        const int64_t idx = static_cast<int64_t>(readPos_);
-        const float frac = static_cast<float>(readPos_ - static_cast<double>(idx));
-
         curPlay_ += (playTarget - curPlay_) * k;
-        float l = 0.0f, r = 0.0f;
-        for (int s = 0; s < n; ++s) {
-            curStemGain_[s] += (targets[s] - curStemGain_[s]) * k;
-            const int16_t* p = tr.pcm[s].data() + 2 * idx;
-            const float sl = static_cast<float>(p[0]) + frac * static_cast<float>(p[2] - p[0]);
-            const float sr = static_cast<float>(p[1]) + frac * static_cast<float>(p[3] - p[1]);
-            l += curStemGain_[s] * sl;
-            r += curStemGain_[s] * sr;
+        for (int s = 0; s < n; ++s) curStemGain_[s] += (targets[s] - curStemGain_[s]) * k;
+        float l, r;
+        frameAt(readPos_, l, r);
+        if (xfLeft_ > 0) {  // just wrapped: fade the old tail out, the loop start in
+            float ol, orr;
+            frameAt(xfPos_, ol, orr);
+            const float w = static_cast<float>(xfLeft_) / kLoopXfade;
+            l = l * (1.0f - w) + ol * w;
+            r = r * (1.0f - w) + orr * w;
+            xfPos_ += step;
+            --xfLeft_;
         }
         l *= curPlay_ * kInt16ToFloat;
         r *= curPlay_ * kInt16ToFloat;
@@ -276,7 +366,7 @@ void Deck::renderVarispeed(float* outL, float* outR, int frames, const float* ta
         outR[i] += r;
         blockPeak = std::max(blockPeak, std::max(std::fabs(l), std::fabs(r)));
 
-        readPos_ += step;
+        advance(readPos_, step);
         if (!playing && curPlay_ < 1e-4f) {  // fade-out finished
             curPlay_ = 0.0f;
             break;
@@ -321,21 +411,23 @@ void Deck::mixInput(float* inL, float* inR, int count, const float* targets) {
     const TrackData& tr = *current_;
     const int n = tr.numStems;
     const float k = smoothCoef_;
-    int64_t idx = static_cast<int64_t>(readPos_);
-    for (int i = 0; i < count; ++i, ++idx) {
-        float l = 0.0f, r = 0.0f;
-        if (idx >= 0 && idx < tr.length) {
-            for (int s = 0; s < n; ++s) {
-                curStemGain_[s] += (targets[s] - curStemGain_[s]) * k;
-                const int16_t* p = tr.pcm[s].data() + 2 * idx;
-                l += curStemGain_[s] * static_cast<float>(p[0]);
-                r += curStemGain_[s] * static_cast<float>(p[1]);
-            }
+    for (int i = 0; i < count; ++i) {
+        for (int s = 0; s < n; ++s) curStemGain_[s] += (targets[s] - curStemGain_[s]) * k;
+        float l, r;
+        frameAt(readPos_, l, r);
+        if (xfLeft_ > 0) {  // loop wrap: crossfade (before the stretcher)
+            float ol, orr;
+            frameAt(xfPos_, ol, orr);
+            const float w = static_cast<float>(xfLeft_) / kLoopXfade;
+            l = l * (1.0f - w) + ol * w;
+            r = r * (1.0f - w) + orr * w;
+            xfPos_ += 1.0;
+            --xfLeft_;
         }
         inL[i] = l * kInt16ToFloat;
         inR[i] = r * kInt16ToFloat;
+        advance(readPos_, 1.0);
     }
-    readPos_ += count;
 }
 
 void Deck::renderKeylock(float* outL, float* outR, int frames, const float* targets, bool playing,

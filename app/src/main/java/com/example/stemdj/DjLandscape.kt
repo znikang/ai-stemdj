@@ -229,6 +229,8 @@ private fun androidx.compose.foundation.layout.ColumnScope.ReadyDeck(i: Int, d: 
         for (s in 0 until d.stems) StemPad(i, s, d, vm, Modifier.weight(1f).fillMaxHeight())
     }
 
+    LoopRow(i, d, vm, Modifier.fillMaxWidth().height(44.dp))
+
     // CUE outside, PLAY inside.
     MirrorRow(mirrored, Modifier.fillMaxWidth(), 10,
         {
@@ -261,6 +263,31 @@ internal fun ToggleBox(label: String, on: Boolean, modifier: Modifier, accent: C
         Text(label, maxLines = 1, softWrap = false, style = MaterialTheme.typography.labelLarge,
             color = if (on) (if (accent != null) Color(0xFF0F1115) else MaterialTheme.colorScheme.onSecondaryContainer)
                     else MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+/** LOOP sizes in beats and how they are shown (4 beats = 1 bar). */
+private val LOOP_SIZES = listOf(1 to "1拍", 2 to "½", 4 to "1", 8 to "2", 16 to "4", 32 to "8")
+
+/**
+ * LOOP: loops 1 beat … 8 bars from the beat nearest the playhead, on the beat
+ * grid. Another size resizes it; the lit one again (or ✕) exits.
+ */
+@Composable
+internal fun LoopRow(i: Int, d: DeckUi, vm: DjViewModel, modifier: Modifier) {
+    val on = d.loopStart >= 0f
+    Row(modifier, horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.width(34.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            Text("LOOP", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold,
+                color = if (on) DECK_ACCENT[i] else MaterialTheme.colorScheme.onSurfaceVariant)
+            Text("小節", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        for ((beats, label) in LOOP_SIZES) {
+            ToggleBox(label, on && d.loopBeats == beats, Modifier.weight(1f), accent = DECK_ACCENT[i]) {
+                vm.loop(i, beats)
+            }
+        }
+        if (on) ToggleBox("✕", false, Modifier.width(40.dp)) { vm.exitLoop(i) }
     }
 }
 
@@ -324,6 +351,14 @@ internal fun SeekBar(d: DeckUi, accent: Color, onSeek: (Float) -> Unit, modifier
                     size = Size(if (phrase) 2f else 1f, barH + 6f))
                 k += 4
             }
+        }
+        // Loop region
+        if (d.duration > 0 && d.loopStart >= 0f && d.loopEnd > d.loopStart) {
+            val x0 = size.width * (d.loopStart / d.duration).coerceIn(0f, 1f)
+            val x1 = size.width * (d.loopEnd / d.duration).coerceIn(0f, 1f)
+            drawRect(Color(0xFF30A46C).copy(alpha = 0.35f), topLeft = Offset(x0, 0f), size = Size((x1 - x0).coerceAtLeast(2f), size.height))
+            drawRect(Color(0xFF30A46C), topLeft = Offset(x0, 0f), size = Size(2f, size.height))
+            drawRect(Color(0xFF30A46C), topLeft = Offset(x1 - 2f, 0f), size = Size(2f, size.height))
         }
         drawRect(Color.White, topLeft = Offset(size.width * f - 2f, 0f), size = Size(4f, size.height))
         // CUE point

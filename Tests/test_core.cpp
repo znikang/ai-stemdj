@@ -688,6 +688,60 @@ static void testSync() {
     }
 }
 
+static void testLoop() {
+    std::puts("loop");
+    for (bool keylock : {false, true}) {
+        const double sr = 48000;
+        StemEngine e(sr);
+        e.setCrossfader(0.0f);
+        e.setMasterGain(1.0f);
+        std::vector<float> L, R;
+        Deck& a = e.deck(0);
+        a.loadTrack(makeSineTrack(44100, 30.0));
+        renderSeconds(e, sr, 0.02, L, R);
+        CHECK(!a.loopBeats(4));  // no beats yet
+        a.setBeatGrid(evenGrid(120, 0.0, 30), 0);
+        a.setKeylock(keylock);
+        a.setPlaying(true);
+        renderSeconds(e, sr, 2.1, L, R);
+        CHECK(a.loopBeats(4));  // 4 beats from the nearest beat (2.0 s) = 2.0 .. 4.0
+        renderSeconds(e, sr, 0.05, L, R);
+        CHECK(std::fabs(a.loopStartSec() - 2.0) < 1e-3 && std::fabs(a.loopEndSec() - 4.0) < 1e-3);
+        double lo = 1e9, hi = -1e9;
+        float maxJump = 0;
+        float prev = L.back();
+        for (int k = 0; k < 200; ++k) {  // 10 s in 50 ms steps
+            renderSeconds(e, sr, 0.05, L, R);
+            lo = std::min(lo, a.positionSeconds());
+            hi = std::max(hi, a.positionSeconds());
+            if (k > 2)
+                for (float v : L) { maxJump = std::max(maxJump, std::fabs(v - prev)); prev = v; }
+            else prev = L.back();
+        }
+        std::printf("  keylock %d: 10 s in a 2-4 s loop, position %.3f .. %.3f, max step %.3f\n", keylock, lo, hi, maxJump);
+        CHECK(lo >= 1.95 && hi < 4.05);
+        CHECK(a.isPlaying());
+        CHECK(maxJump < 0.2f);  // crossfaded wrap: no click
+        // Resize from the same start.
+        CHECK(a.loopBeats(2));
+        renderSeconds(e, sr, 3.0, L, R);
+        CHECK(std::fabs(a.loopEndSec() - 3.0) < 1e-3);
+        CHECK(a.positionSeconds() >= 1.95 && a.positionSeconds() < 3.05);
+        // Jumping out leaves the loop.
+        a.seekSeconds(10.0);
+        renderSeconds(e, sr, 1.0, L, R);
+        CHECK(a.loopStartSec() < 0);
+        CHECK(a.positionSeconds() > 10.5);
+        // A loop behind the playhead: jump into it.
+        a.setLoop(1.0, 2.0);
+        renderSeconds(e, sr, 0.5, L, R);
+        CHECK(a.positionSeconds() >= 0.95 && a.positionSeconds() < 2.05);
+        a.clearLoop();
+        renderSeconds(e, sr, 3.0, L, R);
+        CHECK(a.loopStartSec() < 0 && a.positionSeconds() > 3.0);
+    }
+}
+
 static void testThreadStress() {
     std::puts("thread stress");
     StemEngine e(48000);
@@ -716,6 +770,8 @@ static void testThreadStress() {
         e.deck(d).setBend(0.9f + (rng() % 20) / 100.0f);
         if (i % 5 == 0) e.deck(d).setBeatGrid(evenGrid(100 + rng() % 60, 0.0, 1.0), 0);
         e.deck(d).setSync(rng() % 2);
+        if (i % 3 == 0) e.deck(d).loopBeats(1 + rng() % 8);
+        if (i % 7 == 0) e.deck(d).clearLoop();
         (void)e.deck(d).currentBpm();
         e.setCrossfader((rng() % 100) / 100.0f);
         (void)e.deck(d).positionSeconds();
@@ -732,6 +788,7 @@ static void testThreadStress() {
 int main() {
     testBeatTracker();
     testSync();
+    testLoop();
     testEngineBasics();
     testNoClicks();
     testKeylock();

@@ -417,11 +417,12 @@ FN(void, setMasterGain)(JNIEnv*, jobject, jlong h, jfloat g) { N(h)->player.engi
 // out = [positionSec, durationSec, isPlaying(0/1), peak, isLoaded(0/1), bpmNow, syncFactor]
 FN(void, getDeckState)(JNIEnv* env, jobject, jlong h, jint d, jfloatArray out) {
     Deck& dk = DECK(h, d);
-    const jfloat v[7] = {static_cast<jfloat>(dk.positionSeconds()),
+    const jfloat v[9] = {static_cast<jfloat>(dk.positionSeconds()),
                          static_cast<jfloat>(dk.durationSeconds()),
                          dk.isPlaying() ? 1.0f : 0.0f, dk.peak(), dk.isLoaded() ? 1.0f : 0.0f,
-                         dk.currentBpm(), dk.syncFactor()};
-    env->SetFloatArrayRegion(out, 0, std::min<jsize>(7, env->GetArrayLength(out)), v);
+                         dk.currentBpm(), dk.syncFactor(),
+                         static_cast<jfloat>(dk.loopStartSec()), static_cast<jfloat>(dk.loopEndSec())};
+    env->SetFloatArrayRegion(out, 0, std::min<jsize>(9, env->GetArrayLength(out)), v);
 }
 
 // Beats of a drums stem: [downbeat, bpm, beat1, beat2, ...] (seconds), or null.
@@ -459,3 +460,6 @@ FN(void, setBeatGrid)(JNIEnv* env, jobject, jlong h, jint d, jdoubleArray jbeats
 }
 
 FN(void, setSync)(JNIEnv*, jobject, jlong h, jint d, jboolean on) { DECK(h, d).setSync(on); }
+FN(jboolean, loopBeats)(JNIEnv*, jobject, jlong h, jint d, jdouble beats) { return DECK(h, d).loopBeats(beats); }
+FN(void, setLoop)(JNIEnv*, jobject, jlong h, jint d, jdouble s, jdouble e) { DECK(h, d).setLoop(s, e); }
+FN(void, clearLoop)(JNIEnv*, jobject, jlong h, jint d) { DECK(h, d).clearLoop(); }

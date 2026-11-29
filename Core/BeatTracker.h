@@ -30,6 +30,8 @@ struct BeatGrid {
     double phaseAt(double sec) const;
     // Seconds per beat around `sec` (average over a few beats).
     double periodAt(double sec) const;
+    // Time of (fractional) beat `index` (extrapolated past both ends).
+    double timeAt(double index) const;
 };
 
 }  // namespace stemdj

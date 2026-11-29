@@ -780,6 +780,7 @@ private fun DeckControls(i: Int, d: DeckUi, vm: DjViewModel) {
             if (d.beats.isNotEmpty()) vm.setSync(i, !d.sync)
         }
     }
+    LoopRow(i, d, vm, Modifier.fillMaxWidth().height(44.dp))
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
         Text(if (d.keylock) "變速不變調" else "黑膠式變速（音高跟著變）",
             style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))

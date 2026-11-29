@@ -42,6 +42,9 @@ data class DeckUi(
     val tempo: Float = 1f,
     val keylock: Boolean = true,
     val cue: Float = 0f,              // CUE point, seconds
+    val loopStart: Float = -1f,       // loop playing now (seconds), -1 = none
+    val loopEnd: Float = -1f,
+    val loopBeats: Int = 0,           // size chosen in the LOOP row (beats)
     val beats: List<Double> = emptyList(),  // beat grid (seconds), from the drums
     val downbeat: Int = 0,            // first beat that starts a bar
     val trackBpm: Float = 0f,         // average tempo of the song at 1x
@@ -92,12 +95,15 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
         for (d in 0..1) NativeBridge.setKeylock(h, d, _state.value.decks[d].keylock)
         // Poll playback state ~30x/s. Cheap: one JNI call per deck.
         viewModelScope.launch {
-            val buf = FloatArray(7)
+            val buf = FloatArray(9)
             var tick = 0
             while (isActive) {
                 for (d in 0..1) {
                     NativeBridge.getDeckState(h, d, buf)
-                    updateDeck(d) { it.copy(position = buf[0], duration = buf[1], playing = buf[2] > 0.5f, peak = buf[3], bpm = buf[5]) }
+                    updateDeck(d) {
+                        it.copy(position = buf[0], duration = buf[1], playing = buf[2] > 0.5f, peak = buf[3], bpm = buf[5],
+                            loopStart = buf[7], loopEnd = buf[8], loopBeats = if (buf[7] < 0f) 0 else it.loopBeats)
+                    }
                     // SYNC moved the speed: move the tempo fader there, so it shows what plays.
                     val dk = _state.value.decks[d]
                     if (tick % 15 == 0 && dk.sync && kotlin.math.abs(buf[6] - 1f) > 0.004f) {
@@ -443,6 +449,26 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
                 updateDeck(deck) { it.copy(status = DeckStatus.Error, error = e.message ?: "無法讀取檔案") }
             }
         }
+    }
+
+    /**
+     * LOOP: [beats] beats from the beat nearest the playhead, on the beat grid.
+     * Another size resizes the loop from the same start; the lit size again exits.
+     */
+    fun loop(deck: Int, beats: Int) {
+        val d = _state.value.decks[deck]
+        if (d.loopStart >= 0f && d.loopBeats == beats) {
+            NativeBridge.clearLoop(h, deck)
+            updateDeck(deck) { it.copy(loopBeats = 0, loopStart = -1f, loopEnd = -1f) }
+            return
+        }
+        if (NativeBridge.loopBeats(h, deck, beats.toDouble())) updateDeck(deck) { it.copy(loopBeats = beats) }
+        else messages.tryEmit("這首的節拍還沒分析好，等一下再按 LOOP")
+    }
+
+    fun exitLoop(deck: Int) {
+        NativeBridge.clearLoop(h, deck)
+        updateDeck(deck) { it.copy(loopBeats = 0, loopStart = -1f, loopEnd = -1f) }
     }
 
     /** Stops this deck's separation, whether it is waiting in the queue or running. It keeps playing the original. */
@@ -940,6 +966,8 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
     private fun loadDeck(deck: Int, key: String, engine: Engine, sepSeconds: Float?,
                          resumeAt: Float? = null, resume: Boolean = false) {
         val keepTempo = if (resumeAt != null) _state.value.decks[deck].tempo else 1f
+        // Switching the original for the stems mid-loop: keep looping.
+        val keepLoop = _state.value.decks[deck].takeIf { resumeAt != null && it.loopStart >= 0f }
         val t0 = android.os.SystemClock.elapsedRealtime()
         if (resumeAt == null) updateDeck(deck) { it.copy(status = DeckStatus.Loading, stage = "載入 stems", sepSeconds = sepSeconds) }
         else updateDeck(deck) { it.copy(stage = "切換到分軌…", sepSeconds = sepSeconds) }
@@ -965,6 +993,7 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
                     // Where the original would be by now (the load took a moment).
                     val elapsed = if (resume) (android.os.SystemClock.elapsedRealtime() - t0) / 1000f * keepTempo else 0f
                     NativeBridge.seek(h, deck, (resumeAt + elapsed).toDouble())
+                    keepLoop?.let { NativeBridge.setLoop(h, deck, it.loopStart.toDouble(), it.loopEnd.toDouble()) }
                     if (resume) NativeBridge.setPlaying(h, deck, true)
                 }
                 updateDeck(deck) {

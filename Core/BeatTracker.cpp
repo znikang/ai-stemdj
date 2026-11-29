@@ -277,6 +277,15 @@ double BeatGrid::phaseAt(double sec) const {
     return i + (sec - t[i]) / (t[i + 1] - t[i]);
 }
 
+double BeatGrid::timeAt(double index) const {
+    const size_t n = t.size();
+    if (n < 2) return 0;
+    if (index <= 0) return t[0] + index * (t[1] - t[0]);
+    if (index >= static_cast<double>(n - 1)) return t[n - 1] + (index - (n - 1)) * (t[n - 1] - t[n - 2]);
+    const size_t i = static_cast<size_t>(index);
+    return t[i] + (index - i) * (t[i + 1] - t[i]);
+}
+
 double BeatGrid::periodAt(double sec) const {
     const size_t n = t.size();
     if (n < 2) return 0.5;

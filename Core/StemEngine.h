@@ -83,7 +83,10 @@ public:
         if (p && !playing_.load()) syncSnap_.store(true);  // SYNC: line up on the first beat
         playing_.store(p);
     }
-    void seekSeconds(double s) { seekRequest_.store(s < 0 ? 0 : s); }
+    void seekSeconds(double s) {
+        userSeek_.store(true);
+        seekRequest_.store(s < 0 ? 0 : s);
+    }
     void setRate(float r) { rate_.store(r < 0.25f ? 0.25f : (r > 4.f ? 4.f : r)); }
     void setGain(float g) { gain_.store(g < 0 ? 0 : g); }
     // Keylock: tempo changes keep the pitch (time-stretch) instead of varispeed.
@@ -108,6 +111,16 @@ public:
     float currentBpm() const { return bpmNow_.load(); }
     // Extra speed factor SYNC applies on top of the rate (1 = none).
     float syncFactor() const { return syncMulShown_.load(); }
+    // Loop [startSec, endSec) of the track; end <= start turns it off. A jump
+    // (seekSeconds) out of the loop leaves it.
+    void setLoop(double startSec, double endSec);
+    void clearLoop() { setLoop(0, 0); }
+    // Loops `beats` beats starting at the beat nearest the playhead (or, when a
+    // loop is on, from its start: resizing). Needs the beat grid; false without.
+    bool loopBeats(double beats);
+    // The loop playing now (track seconds), or -1 / -1 when there is none.
+    double loopStartSec() const { return loopShownS_.load(std::memory_order_relaxed); }
+    double loopEndSec() const { return loopShownE_.load(std::memory_order_relaxed); }
     void setStemGain(int stem, float g);
     void setStemMute(int stem, bool m);
     void setStemSolo(int stem, bool s);
@@ -149,6 +162,11 @@ private:
     float effectiveRate() const { return baseRate() * syncMul_; }
     // Mixes `count` track frames from readPos_ (1x speed) into inL/inR, zero past the end.
     void mixInput(float* inL, float* inR, int count, const float* targets);
+    // Stems mixed at track frame `pos` (linear interpolation), gains as they are now.
+    void frameAt(double pos, float& l, float& r) const;
+    void pollLoop(bool userSeek);  // audio thread: pick up a new loop
+    // Advances `pos` by `step`; wraps at the loop end (starts a short crossfade).
+    void advance(double& pos, double step);
     double heardPos() const;  // track frame that is audible now (keylock adds latency)
 
     // shared
@@ -175,6 +193,11 @@ private:
     std::atomic<bool> syncSnap_{false};
     std::atomic<float> bpmNow_{0.0f};
     std::atomic<float> syncMulShown_{1.0f};
+    std::atomic<bool> userSeek_{false};
+    // Loop, control -> audio: a seqlock (odd generation = being written).
+    std::atomic<uint32_t> loopGen_{0};
+    std::atomic<double> loopReqS_{0.0}, loopReqE_{0.0};
+    std::atomic<double> loopShownS_{-1.0}, loopShownE_{-1.0};
 
     // audio-thread only
     TrackData* current_ = nullptr;
@@ -193,6 +216,12 @@ private:
     double stretchLead_ = 0;      // input frames fed ahead of what is heard (stretcher pre-roll)
     float syncMul_ = 1.0f;        // SYNC speed factor (smoothed)
     float syncTarget_ = 1.0f;
+    uint32_t loopSeen_ = 0;
+    bool loopOn_ = false;
+    double loopS_ = 0, loopE_ = 0;  // track frames
+    static constexpr int kLoopXfade = 128;  // frames of crossfade at the wrap (~3 ms)
+    int xfLeft_ = 0;        // crossfade frames still to go
+    double xfPos_ = 0;      // where the audio would have continued (past the loop end)
 
     friend class StemEngine;
 };
