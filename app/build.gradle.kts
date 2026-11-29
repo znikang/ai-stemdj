@@ -61,7 +61,8 @@ android {
         // Minutes since mid-2025: grows for CI and local builds alike, so either can
         // be installed over the other (versionCode must never go down).
         versionCode = ((System.currentTimeMillis() / 60_000L) - 29_000_000L).toInt()
-        val builtAt = java.text.SimpleDateFormat("MM-dd HH:mm").format(java.util.Date())
+        // (no java.* here: inside android {} "java" is the Gradle java extension)
+        val builtAt = String.format("%tm-%<td %<tH:%<tM", System.currentTimeMillis())
         versionName = if (runNumber != null) "build $runNumber ($commit)" else "local $commit · $builtAt"
 
         ndk {
