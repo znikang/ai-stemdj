@@ -12,6 +12,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.viewModels
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -189,7 +190,12 @@ fun DjScreen(vm: DjViewModel = viewModel()) {
     val importTo: (Int) -> Unit = { deck -> pickers[deck].launch(arrayOf("audio/*")) }
 
     Scaffold(
-        bottomBar = { if (!wide) TabBar(tab, { tab = it }, compact = false) },
+        bottomBar = {
+            if (!wide) Column {
+                if (tab != 0) MiniPlayer(state, vm, onOpen = { tab = 0 })
+                TabBar(tab, { tab = it }, compact = false)
+            }
+        },
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding)) {
             if (wide) {
@@ -222,6 +228,8 @@ fun DjScreen(vm: DjViewModel = viewModel()) {
                     else -> SettingsTab(state, vm)
                 }
             }
+            // Unfolded: the bar sits under the page (the tabs are at the top).
+            if (wide && tab != 0) MiniPlayer(state, vm, onOpen = { tab = 0 })
         }
     }
 }
@@ -258,6 +266,42 @@ internal fun onAirDeck(state: DjUiState): Int? {
         playing.size == 1 -> playing[0]
         playing.size == 2 -> if (state.crossfader <= 0.5f) 0 else 1
         else -> ready.firstOrNull()
+    }
+}
+
+/**
+ * "Now playing" bar on the other tabs, like a music player: each loaded deck's
+ * title, progress and play / pause. Tap it to go back to the decks.
+ */
+@Composable
+internal fun MiniPlayer(state: DjUiState, vm: DjViewModel, onOpen: () -> Unit) {
+    val ready = (0..1).filter { state.decks[it].status == DeckStatus.Ready }
+    if (ready.isEmpty()) return
+    androidx.compose.material3.Surface(
+        Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp).clickable(onClick = onOpen),
+        shape = androidx.compose.foundation.shape.RoundedCornerShape(16.dp),
+        tonalElevation = 6.dp,
+    ) {
+        Column(Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
+            for (d in ready) {
+                val s = state.decks[d]
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(if (d == 0) "A" else "B", fontWeight = androidx.compose.ui.text.font.FontWeight.Bold, color = DECK_ACCENT[d])
+                    Column(Modifier.weight(1f)) {
+                        Text(s.title.substringBeforeLast('.'), style = MaterialTheme.typography.bodyMedium, maxLines = 1)
+                        LinearProgressIndicator(
+                            progress = { if (s.duration > 0) (s.position / s.duration).coerceIn(0f, 1f) else 0f },
+                            modifier = Modifier.fillMaxWidth().height(3.dp), color = DECK_ACCENT[d],
+                        )
+                    }
+                    Text("-" + fmt((s.duration - s.position).coerceAtLeast(0f)), style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    androidx.compose.material3.FilledTonalIconButton(onClick = { vm.togglePlay(d) }, modifier = Modifier.size(44.dp)) {
+                        Text(if (s.playing) "❚❚" else "▶", style = MaterialTheme.typography.titleMedium)
+                    }
+                }
+            }
+        }
     }
 }
 

@@ -84,6 +84,7 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
     val state: StateFlow<DjUiState> = _state
 
     private var playbackService = false  // PlaybackService running
+    private var lastAnyPlaying = false
 
     init {
         for (d in 0..1) NativeBridge.setKeylock(h, d, _state.value.decks[d].keylock)
@@ -103,13 +104,26 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
                         updateDeck(d) { it.copy(tempo = r) }
                     }
                 }
-                // Playing: keep the process alive in the background (notification).
-                val playingNow = _state.value.decks.filter { it.playing }
-                if (playingNow.isNotEmpty() != playbackService) {
-                    playbackService = playingNow.isNotEmpty()
-                    if (playbackService) PlaybackService.start(getApplication(), playingNow.joinToString("、") { it.title.substringBeforeLast('.') })
-                    else PlaybackService.stop(getApplication())
+                // Media player for Android: notification / lock screen controls, and the
+                // process kept alive while playing in the background.
+                val st = _state.value
+                val anyPlaying = st.decks.any { it.playing }
+                val onAir = onAirDeck(st)
+                if (onAir == null) {
+                    if (playbackService) { PlaybackService.stop(getApplication()); playbackService = false }
+                } else if (anyPlaying != lastAnyPlaying || tick % 30 == 0) {
+                    val dk = st.decks[onAir]
+                    if (anyPlaying || playbackService) {
+                        PlaybackService.update(getApplication(), PlaybackService.State(
+                            title = dk.title.substringBeforeLast('.'),
+                            subtitle = "StemDJ · Deck ${if (onAir == 0) "A" else "B"}" +
+                                (dk.lyrics?.artistName?.takeIf { it.isNotBlank() }?.let { " · $it" } ?: ""),
+                            durationMs = (dk.duration * 1000).toLong(), positionMs = (dk.position * 1000).toLong(),
+                            playing = anyPlaying, speed = dk.tempo))
+                        playbackService = true
+                    }
                 }
+                lastAnyPlaying = anyPlaying
                 if (++tick % 30 == 0) NativeBridge.collectGarbage(h)
                 delay(33)
             }
@@ -499,7 +513,20 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
     val mac = MacClient(app)
     init { mac.startDiscovery() }
 
+    init {
+        // Notification / lock screen / headset play-pause: the deck you hear.
+        PlaybackControl.setPlaying = { on ->
+            viewModelScope.launch {
+                val st = _state.value
+                val d = onAirDeck(st) ?: return@launch
+                if (on) NativeBridge.setPlaying(h, d, true)
+                else for (k in 0..1) if (st.decks[k].playing) NativeBridge.setPlaying(h, k, false)
+            }
+        }
+    }
+
     override fun onCleared() {
+        PlaybackControl.setPlaying = null
         PlaybackService.stop(getApplication())
         mac.stopDiscovery()
         super.onCleared()
