@@ -148,6 +148,17 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
                     if (eng == Engine.NPU && Settings.npuPartResults(app, eng) == null && android.os.Build.MODEL == "SM-F9710" && nParts == 15) {
                         Settings.setNpuPartResults(app, "15:4,5,6,7,8,9,10", eng)
                     }
+                    // htdemucs_6s has the same layers and the same cut points as htdemucs
+                    // (only the last convolutions are wider), so start from the 4-stem
+                    // results instead of a 1–2 hour scan where the encoder/decoder parts
+                    // each time out. "完整重測" still scans every part.
+                    if (eng.stems == 6 && Settings.npuPartResults(app, eng) == null) {
+                        val four = Settings.npuPartResults(app, Engine.NPU)
+                            ?: if (android.os.Build.MODEL == "SM-F9710") "15:4,5,6,7,8,9,10" else null
+                        if (four != null && four.substringBefore(':').toIntOrNull() == nParts) {
+                            Settings.setNpuPartResults(app, four, eng)
+                        }
+                    }
                     val saved = Settings.npuPartResults(app, eng)?.split(":")
                     val okParts = mutableListOf<Int>()
                     if (!full && saved != null && saved.size == 2 && saved[0].toIntOrNull() == nParts) {
