@@ -71,4 +71,10 @@ object NativeBridge {
     external fun mp3Encode(enc: Long, pcm: ShortArray, frames: Int): ByteArray?
     external fun mp3Finish(enc: Long): ByteArray
     external fun mp3Close(enc: Long)
+
+    // whisper.cpp: word-timed lyrics on the phone (whisper_jni.cpp)
+    external fun whisperInit(modelPath: String): Long
+    external fun whisperFree(ctx: Long)
+    /** JSON [{"text", "words": [{"w", "s", "e"}]}] or null. Slow: background thread. */
+    external fun whisperTranscribeWav(ctx: Long, wavPath: String, language: String?, threads: Int): String?
 }

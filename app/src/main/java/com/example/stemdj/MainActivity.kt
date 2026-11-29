@@ -549,6 +549,16 @@ private fun LyricsDialog(i: Int, d: DeckUi, vm: DjViewModel, onDismiss: () -> Un
         title = { Text(if (searchMode) "搜尋歌詞（LRCLIB）" else "${l?.trackName} · ${l?.artistName}", maxLines = 2) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (d.lyricsTiming || d.lyricsStatus.isNotEmpty()) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (d.lyricsTiming) androidx.compose.material3.CircularProgressIndicator(Modifier.width(16.dp).height(16.dp), strokeWidth = 2.dp)
+                        Text(d.lyricsStatus, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+                if (!searchMode && l != null) {
+                    Text("來源：${l.source}" + if (l.hasWords) "（逐字）" else "（逐行）", style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
                 if (searchMode) {
                     OutlinedTextField(title, { title = it }, label = { Text("歌名") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     OutlinedTextField(artist, { artist = it }, label = { Text("歌手（可以空白）") }, singleLine = true, modifier = Modifier.fillMaxWidth())
@@ -645,6 +655,9 @@ private fun LyricsDialog(i: Int, d: DeckUi, vm: DjViewModel, onDismiss: () -> Un
         confirmButton = { TextButton(onClick = onDismiss) { Text("關閉") } },
         dismissButton = {
             Row {
+                if (d.status == DeckStatus.Ready && !d.lyricsTiming) {
+                    TextButton(onClick = { vm.timeLyrics(i) }) { Text("手機自動對時間") }
+                }
                 if (!searchMode) TextButton(onClick = { searchMode = true }) { Text("換一個版本") }
                 if (l != null) TextButton(onClick = { vm.clearLyrics(i); onDismiss() }) { Text("移除") }
             }

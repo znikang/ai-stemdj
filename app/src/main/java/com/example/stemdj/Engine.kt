@@ -73,6 +73,11 @@ object Settings {
 
     fun setExportMp3(c: Context, v: Boolean) = prefs(c).edit().putBoolean("exportMp3", v).apply()
 
+    /** After separating on the phone, time the lyrics to the vocals (Whisper). */
+    fun autoLyrics(c: Context): Boolean = prefs(c).getBoolean("autoLyrics", true)
+
+    fun setAutoLyrics(c: Context, v: Boolean) = prefs(c).edit().putBoolean("autoLyrics", v).apply()
+
     /** Start separating as soon as a song is imported (it plays as-is meanwhile). */
     fun autoSeparate(c: Context): Boolean = prefs(c).getBoolean("autoSeparate", true)
 

@@ -1,0 +1,197 @@
+package com.example.stemdj
+
+import android.os.Build
+import java.text.Normalizer
+
+/** A word (or token) Whisper heard, seconds. */
+data class HeardWord(val text: String, val start: Double, val end: Double)
+
+/** One Whisper segment: its text and timed words. */
+data class HeardSegment(val text: String, val words: List<HeardWord>)
+
+/** A lyric line with per-unit timing (ms). */
+data class AlignedLine(val timeMs: Long, val text: String, val words: List<LyricWord>)
+
+/**
+ * Lines up lyric text with what Whisper heard in the vocals (edit-distance DP
+ * over units: each CJK character, each Latin word). Same algorithm as the Mac
+ * and iPhone apps (LyricsAligner.swift).
+ */
+object LyricsAligner {
+    private val s2t by lazy {
+        if (Build.VERSION.SDK_INT >= 29) runCatching { android.icu.text.Transliterator.getInstance("Traditional-Simplified") }.getOrNull()
+        else null
+    }
+
+    /** Matching key: NFKC, lower case, katakana -> hiragana, traditional -> simplified. */
+    fun normalize(s: String): String {
+        var t = Normalizer.normalize(s, Normalizer.Form.NFKC).lowercase()
+        t = buildString(t.length) { for (c in t) append(if (c in 'ァ'..'ヶ') c - 0x60 else c) }
+        s2t?.let { t = it.transliterate(t) }
+        return t
+    }
+
+    fun isCJK(c: Char): Boolean {
+        val v = c.code
+        return v in 0x3040..0x30FF || v in 0x3400..0x4DBF || v in 0x4E00..0x9FFF ||
+            v in 0xF900..0xFAFF || v in 0xAC00..0xD7AF || v in 0xFF66..0xFF9D
+    }
+
+    /** (display, key) units: each CJK character, each Latin / number word. */
+    fun units(text: String): List<Pair<String, String>> {
+        val out = mutableListOf<Pair<String, String>>()
+        val memo = HashMap<String, String>()
+        fun key(u: String) = memo.getOrPut(u) { normalize(u) }
+        val word = StringBuilder()
+        fun flush() {
+            if (word.isNotEmpty()) { out += word.toString() to key(word.toString()); word.clear() }
+        }
+        for (c in text) {
+            when {
+                isCJK(c) -> { flush(); out += c.toString() to key(c.toString()) }
+                c.isLetterOrDigit() || c == '\'' -> word.append(c)
+                else -> flush()
+            }
+        }
+        flush()
+        return out
+    }
+
+    class Result(val lines: List<AlignedLine>, val matched: Double)
+
+    fun align(lines: List<String>, lrcTimes: List<Long>?, heard: List<HeardWord>): Result {
+        data class LU(val disp: String, val key: String, val line: Int)
+        data class HU(val key: String, val t: Double, val d: Double)
+        val lu = lines.flatMapIndexed { li, l -> units(l).map { LU(it.first, it.second, li) } }
+        val hu = heard.flatMap { w ->
+            val us = units(w.text)
+            if (us.isEmpty()) emptyList() else {
+                val step = maxOf(0.01, (w.end - w.start) / us.size)
+                us.mapIndexed { k, u -> HU(u.second, w.start + k * step, step) }
+            }
+        }
+        val n = lu.size
+        val m = hu.size
+        val times = arrayOfNulls<Double>(n)
+        val durs = arrayOfNulls<Double>(n)
+        var matched = 0
+        if (n > 0 && m > 0) {
+            val w = m + 1
+            val cost = IntArray((n + 1) * w)
+            val dir = ByteArray((n + 1) * w)  // 0 diag, 1 up (skip lyric), 2 left (skip heard)
+            for (i in 1..n) { cost[i * w] = i; dir[i * w] = 1 }
+            for (j in 1..m) { cost[j] = j; dir[j] = 2 }
+            for (i in 1..n) for (j in 1..m) {
+                val same = lu[i - 1].key == hu[j - 1].key
+                val d = cost[(i - 1) * w + j - 1] + if (same) 0 else 1
+                val u = cost[(i - 1) * w + j] + 1
+                val l = cost[i * w + j - 1] + 1
+                if (d <= u && d <= l) { cost[i * w + j] = d; dir[i * w + j] = 0 }
+                else if (u <= l) { cost[i * w + j] = u; dir[i * w + j] = 1 }
+                else { cost[i * w + j] = l; dir[i * w + j] = 2 }
+            }
+            var i = n
+            var j = m
+            while (i > 0 && j > 0) {
+                when (dir[i * w + j].toInt()) {
+                    0 -> {
+                        if (lu[i - 1].key == hu[j - 1].key) { times[i - 1] = hu[j - 1].t; durs[i - 1] = hu[j - 1].d; matched++ }
+                        i--; j--
+                    }
+                    1 -> i--
+                    else -> j--
+                }
+            }
+        }
+        // Unmatched units: between matched neighbours (staying next to their own
+        // line across a pause), else from the LRC line time, else spread evenly.
+        val known = times.indices.filter { times[it] != null }
+        for (k in 0 until n) {
+            if (times[k] != null) continue
+            val p = known.lastOrNull { it < k }
+            val q = known.firstOrNull { it > k }
+            times[k] = when {
+                p != null && q != null -> {
+                    val tp = times[p]!!
+                    val tq = times[q]!!
+                    val lerp = tp + (tq - tp) * (k - p) / (q - p)
+                    val sameP = lu[p].line == lu[k].line
+                    val sameQ = lu[q].line == lu[k].line
+                    when {
+                        sameP && !sameQ -> minOf(lerp, tp + 0.3 * (k - p))
+                        sameQ && !sameP -> maxOf(lerp, tq - 0.3 * (q - k))
+                        else -> lerp
+                    }
+                }
+                lrcTimes != null && lu[k].line < lrcTimes.size -> {
+                    val first = lu.indexOfFirst { it.line == lu[k].line }
+                    lrcTimes[lu[k].line] / 1000.0 + 0.25 * (k - first)
+                }
+                p != null -> times[p]!! + 0.3 * (k - p)
+                q != null -> maxOf(0.0, times[q]!! - 0.3 * (q - k))
+                else -> 0.3 * k
+            }
+        }
+        for (k in 1 until n) if (times[k]!! < times[k - 1]!!) times[k] = times[k - 1]
+
+        val out = mutableListOf<AlignedLine>()
+        for ((li, text) in lines.withIndex()) {
+            val idx = lu.indices.filter { lu[it].line == li }
+            if (idx.isEmpty()) {
+                val t = lrcTimes?.getOrNull(li) ?: (out.lastOrNull()?.timeMs?.plus(2000) ?: 0L)
+                out += AlignedLine(t, text, emptyList())
+                continue
+            }
+            val words = idx.mapIndexed { pos, k ->
+                val t = times[k]!!
+                val nextT = if (pos + 1 < idx.size) times[idx[pos + 1]]!! else t + (durs[k] ?: 0.3)
+                val d = minOf(maxOf(0.05, nextT - t), maxOf(0.05, durs[k] ?: 0.6) * 3)
+                LyricWord((t * 1000).toLong(), (d * 1000).toLong(), lu[k].disp)
+            }
+            out += AlignedLine(words.first().timeMs, text, words)
+        }
+        return Result(out, if (n > 0) matched.toDouble() / n else 0.0)
+    }
+
+    /** Lines straight from what Whisper heard (no lyrics anywhere). */
+    fun linesFromWhisper(segments: List<HeardSegment>): List<AlignedLine> = segments.mapNotNull { s ->
+        val text = s.text.trim()
+        val first = s.words.firstOrNull() ?: return@mapNotNull null
+        if (text.isEmpty()) return@mapNotNull null
+        AlignedLine((first.start * 1000).toLong(), text, s.words.map {
+            LyricWord((it.start * 1000).toLong(), (maxOf(0.05, it.end - it.start) * 1000).toLong(), it.text.trim())
+        })
+    }
+
+    /** 0…1: how much of `a` also appears, in order, in `b`. */
+    fun similarity(a: String, b: String): Double {
+        val ua = units(a).map { it.second }
+        val ub = units(b).map { it.second }
+        if (ua.isEmpty() || ub.isEmpty()) return 0.0
+        var prev = IntArray(ub.size + 1)
+        for (x in ua) {
+            val cur = IntArray(ub.size + 1)
+            for ((j, y) in ub.withIndex()) cur[j + 1] = if (x == y) prev[j] + 1 else maxOf(prev[j + 1], cur[j])
+            prev = cur
+        }
+        return prev[ub.size].toDouble() / ua.size
+    }
+
+    /** Main language of a lyrics text (kana -> ja, hangul -> ko, han -> zh, else en); null: detect. */
+    fun language(text: String): String? {
+        var kana = 0; var hangul = 0; var han = 0; var latin = 0
+        for (c in text) {
+            when (c.code) {
+                in 0x3040..0x30FF -> kana++
+                in 0xAC00..0xD7AF -> hangul++
+                in 0x4E00..0x9FFF, in 0x3400..0x4DBF -> han++
+                in 0x41..0x5A, in 0x61..0x7A -> latin++
+            }
+        }
+        val cjk = kana + hangul + han
+        if (cjk == 0) return if (latin > 0) "en" else null
+        if (kana * 10 >= cjk) return "ja"
+        if (hangul > han) return "ko"
+        return if (cjk * 3 >= latin) "zh" else "en"
+    }
+}

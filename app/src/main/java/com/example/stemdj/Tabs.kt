@@ -298,6 +298,15 @@ fun SettingsTab(state: DjUiState, vm: DjViewModel) {
                     }
                     androidx.compose.material3.Switch(checked = auto, onCheckedChange = { auto = it; Settings.setAutoSeparate(context, it) })
                 }
+                var autoLyr by remember { mutableStateOf(Settings.autoLyrics(context)) }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("手機分完自動對歌詞時間")
+                        Text("Whisper 聽人聲軌逐字對齊（第一次下載約 550 MB，一首約 1–2 分鐘）。Mac 分的歌由 Mac 對好。",
+                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    androidx.compose.material3.Switch(checked = autoLyr, onCheckedChange = { autoLyr = it; Settings.setAutoLyrics(context, it) })
+                }
                 androidx.compose.material3.HorizontalDivider()
                 Text("匯出格式", style = MaterialTheme.typography.titleSmall)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

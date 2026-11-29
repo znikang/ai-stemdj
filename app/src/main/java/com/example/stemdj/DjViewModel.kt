@@ -50,6 +50,7 @@ data class DeckUi(
     val mixOnly: Boolean = false,
     val sepRunning: Boolean = false,  // separation of this song in progress (mixOnly)
     val stemsReady: Boolean = false,  // separated while the original played: tap to switch
+    val lyricsTiming: Boolean = false, // Whisper on the phone is timing the lyrics
     val tags: SongTags? = null,       // title/artist used for the lyrics search
     val lyrics: SongLyrics? = null,
     val lyricsStatus: String = "",    // "搜尋歌詞中…", "找不到歌詞", errors; "" when lyrics are shown
@@ -694,6 +695,42 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
         for (d in 0..1) updateDeckIf(d, key, f)
     }
 
+    // ---------------------------------------------- lyrics timed on the phone
+
+    private val phoneLyrics by lazy { PhoneLyrics(getApplication()) }
+
+    /** Word timing from this recording: Whisper (whisper.cpp) on the vocals stem, or the original. */
+    fun timeLyrics(deck: Int) {
+        val d = _state.value.decks[deck]
+        val key = d.key ?: return
+        if (d.lyricsTiming) return
+        val engine = d.engine
+        val stems = if (!d.mixOnly && engine != null) repo.stemFiles(key, engine) else emptyList()
+        val wav = stems.getOrNull(3)?.takeIf { it.exists() } ?: java.io.File(repo.songDir(key), "mix.wav").takeIf { it.exists() } ?: return
+        val current = d.lyrics
+        val tags = d.tags ?: SongTags(d.title.substringBeforeLast('.'), "", "", d.duration.toDouble())
+        forDecksWith(key) { it.copy(lyricsTiming = true, lyricsStatus = "手機對歌詞時間中…") }
+        viewModelScope.launch(Dispatchers.IO) {
+            val result = try {
+                phoneLyrics.make(wav, current, tags) { s -> forDecksWith(key) { it.copy(lyricsStatus = s) } }
+            } catch (e: Exception) {
+                forDecksWith(key) { it.copy(lyricsStatus = "對時間失敗：${e.message ?: "錯誤"}") }
+                null
+            } finally {
+                phoneLyrics.release()  // give the ~1 GB back
+            }
+            if (result != null) {
+                lyricsStore.save(key, result)
+                forDecksWith(key) { it.copy(lyrics = result, lyricsStatus = "", lyricsTiming = false) }
+            } else {
+                forDecksWith(key) {
+                    it.copy(lyricsTiming = false, lyricsStatus = if (it.lyricsStatus.startsWith("對時間失敗")) it.lyricsStatus
+                        else if (current != null) "" else "找不到歌詞，人聲也聽不出字")
+                }
+            }
+        }
+    }
+
     /** Manual search from the lyrics dialog. */
     suspend fun searchLyrics(title: String, artist: String, durationSec: Double): List<LrcLib.Hit> =
         withContext(Dispatchers.IO) {
@@ -842,6 +879,10 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
                         mixOnly = false, stemsReady = false, sepRunning = false, stage = "")
                 }
                 loadBeats(deck, key, engine)
+                // Fresh separation on the phone: time the lyrics to the vocals.
+                val now2 = _state.value.decks[deck]
+                if (sepSeconds != null && !engine.isMac && Settings.autoLyrics(getApplication()) &&
+                    now2.lyrics?.hasWords != true) timeLyrics(deck)
             } else {
                 updateDeck(deck) { it.copy(status = DeckStatus.Error, error = err) }
             }
