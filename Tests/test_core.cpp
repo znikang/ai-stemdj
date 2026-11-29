@@ -7,6 +7,7 @@
 #include <thread>
 #include <vector>
 
+#include "BeatTracker.h"
 #include "Resampler.h"
 #include "Separator.h"
 #include "StemEngine.h"
@@ -509,6 +510,67 @@ static void testScratch() {
     d.setBend(1.0f);
 }
 
+// Synthetic drum track: kick on even beats, snare on odd, hats on eighths.
+// Tempo goes linearly from bpm0 to bpm1; jitter (s) mimics a live drummer.
+static std::vector<float> drumTrack(double sr, double secs, double bpm0, double bpm1, double jitter,
+                                    std::vector<double>& truth) {
+    std::vector<float> x(static_cast<size_t>(sr * secs), 0.f);
+    std::mt19937 rng(7);
+    std::normal_distribution<float> nd(0, 1);
+    std::normal_distribution<double> jd(0, 1);
+    auto add = [&](double at, int type) {
+        const size_t s0 = static_cast<size_t>(at * sr);
+        for (size_t i = 0; i < static_cast<size_t>(0.25 * sr) && s0 + i < x.size(); ++i) {
+            const double t = i / sr;
+            float v = 0;
+            if (type == 0) v = 0.9f * std::exp(-t * 18) * std::sin(2 * kPi * (55 + 60 * std::exp(-t * 40)) * t);
+            if (type == 1) v = 0.5f * std::exp(-t * 25) * nd(rng) + 0.3f * std::exp(-t * 20) * std::sin(2 * kPi * 190 * t);
+            if (type == 2) v = 0.15f * std::exp(-t * 90) * nd(rng);
+            x[s0 + i] += v;
+        }
+    };
+    int k = 0;
+    for (double t = 0.5; t < secs - 0.5; ++k) {
+        const double tj = t + jitter * jd(rng);
+        truth.push_back(tj);
+        const double P = 60.0 / (bpm0 + (bpm1 - bpm0) * t / secs);
+        add(tj, k % 2 ? 1 : 0);
+        add(tj, 2);
+        add(tj + P / 2, 2);
+        t += P;
+    }
+    return x;
+}
+
+static void testBeatTracker() {
+    std::printf("testBeatTracker\n");
+    struct Case { double sr, b0, b1, jitter, maxErrMs; };
+    for (const Case c : {Case{44100, 128, 128, 0, 8}, Case{48000, 90, 90, 0, 8}, Case{44100, 118, 126, 0.012, 15}}) {
+        std::vector<double> truth;
+        const auto x = drumTrack(c.sr, 40, c.b0, c.b1, c.jitter, truth);
+        const BeatInfo r = trackBeats(x.data(), static_cast<int64_t>(x.size()), c.sr);
+        CHECK(std::fabs(r.bpm - 0.5 * (c.b0 + c.b1)) < 1.0);
+        int miss = 0;
+        double worst = 0;
+        for (double tb : truth) {
+            if (tb < 2 || tb > 38) continue;
+            double best = 1e9;
+            for (double d : r.beats) best = std::min(best, std::fabs(d - tb));
+            if (best > 0.07) ++miss; else worst = std::max(worst, best);
+        }
+        CHECK(miss == 0);
+        CHECK(worst * 1000 < c.maxErrMs);
+        BeatGrid g{r.beats, r.downbeat};
+        CHECK(g.valid());
+        const double mid = r.beats[r.beats.size() / 2];
+        CHECK(std::fabs(g.phaseAt(mid) - static_cast<double>(r.beats.size() / 2)) < 1e-9);
+        CHECK(std::fabs(60.0 / g.periodAt(mid) - 0.5 * (c.b0 + c.b1)) < 6.0);
+    }
+    // silence: no beats
+    std::vector<float> quiet(44100 * 10, 0.f);
+    CHECK(trackBeats(quiet.data(), static_cast<int64_t>(quiet.size()), 44100).beats.empty());
+}
+
 static void testThreadStress() {
     std::puts("thread stress");
     StemEngine e(48000);
@@ -548,6 +610,7 @@ static void testThreadStress() {
 }
 
 int main() {
+    testBeatTracker();
     testEngineBasics();
     testNoClicks();
     testKeylock();

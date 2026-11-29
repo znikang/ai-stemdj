@@ -87,6 +87,7 @@ set(CORE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../../../../Core)
 
 add_library(stemdj SHARED
     ${CORE_DIR}/StemEngine.cpp
+    ${CORE_DIR}/BeatTracker.cpp
     ${CORE_DIR}/WavIO.cpp
     ${CORE_DIR}/Resampler.cpp
     ${CORE_DIR}/Separator.cpp
