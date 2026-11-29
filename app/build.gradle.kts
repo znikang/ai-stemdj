@@ -51,11 +51,18 @@ android {
         targetSdk = 35
         // CI build number + commit, shown in the app and in crash/NPU reports.
         val runNumber = System.getenv("GITHUB_RUN_NUMBER")
-        val commit = System.getenv("GITHUB_SHA")?.take(7) ?: "local"
+        val commit = System.getenv("GITHUB_SHA")?.take(7)
+            ?: runCatching {
+                // Local build: the checked-out commit, so a crash report shows whether
+                // the phone really runs the latest pull.
+                val p = ProcessBuilder("git", "rev-parse", "--short=7", "HEAD").directory(rootDir).start()
+                p.inputStream.bufferedReader().readText().trim().takeIf { p.waitFor() == 0 && it.isNotEmpty() }
+            }.getOrNull() ?: "local"
         // Minutes since mid-2025: grows for CI and local builds alike, so either can
         // be installed over the other (versionCode must never go down).
         versionCode = ((System.currentTimeMillis() / 60_000L) - 29_000_000L).toInt()
-        versionName = if (runNumber != null) "build $runNumber ($commit)" else "local build"
+        val builtAt = java.text.SimpleDateFormat("MM-dd HH:mm").format(java.util.Date())
+        versionName = if (runNumber != null) "build $runNumber ($commit)" else "local $commit · $builtAt"
 
         ndk {
             // arm64 = real phones, x86_64 = emulator
