@@ -99,3 +99,7 @@ add_library(stemdj SHARED
 target_include_directories(stemdj PRIVATE ${CORE_DIR})
 target_compile_options(stemdj PRIVATE -Wall -Wextra -O2 -fopenmp)
 target_link_libraries(stemdj mp3lame demucs demucs_onnx ${ORT_LIB} oboe::oboe log android)
+# Android 15+ devices may use 16 KB memory pages: align our library's LOAD
+# segments to 16 KB (NDK r27 defaults to 4 KB). The prebuilt ORT/QNN/Oboe
+# libraries already are.
+target_link_options(stemdj PRIVATE "-Wl,-z,max-page-size=16384" "-Wl,-z,common-page-size=16384")

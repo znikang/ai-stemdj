@@ -64,7 +64,7 @@ android {
         externalNativeBuild {
             cmake {
                 // Oboe's prefab package requires the shared C++ runtime.
-                arguments += listOf("-DANDROID_STL=c++_shared")
+                arguments += listOf("-DANDROID_STL=c++_shared", "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON")
             }
         }
     }
