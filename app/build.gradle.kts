@@ -50,10 +50,12 @@ android {
         minSdk = 26
         targetSdk = 35
         // CI build number + commit, shown in the app and in crash/NPU reports.
-        val runNumber = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1
+        val runNumber = System.getenv("GITHUB_RUN_NUMBER")
         val commit = System.getenv("GITHUB_SHA")?.take(7) ?: "local"
-        versionCode = runNumber
-        versionName = "build $runNumber ($commit)"
+        // Minutes since mid-2025: grows for CI and local builds alike, so either can
+        // be installed over the other (versionCode must never go down).
+        versionCode = ((System.currentTimeMillis() / 60_000L) - 29_000_000L).toInt()
+        versionName = if (runNumber != null) "build $runNumber ($commit)" else "local build"
 
         ndk {
             // arm64 = real phones, x86_64 = emulator
