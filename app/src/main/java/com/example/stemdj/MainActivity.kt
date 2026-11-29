@@ -174,6 +174,14 @@ fun DjScreen(vm: DjViewModel = viewModel()) {
         vm.messages.collect { android.widget.Toast.makeText(context, it, android.widget.Toast.LENGTH_LONG).show() }
     }
 
+    // Screen stays on while a deck plays (no dimming / locking mid-set).
+    val view = androidx.compose.ui.platform.LocalView.current
+    val anyPlaying = state.decks.any { it.playing }
+    androidx.compose.runtime.DisposableEffect(anyPlaying) {
+        view.keepScreenOn = anyPlaying
+        onDispose { view.keepScreenOn = false }
+    }
+
     // Unfolded Fold (inner screen is ~square, either way up): two-handed DJ layout.
     val conf = androidx.compose.ui.platform.LocalConfiguration.current
     val wide = conf.screenWidthDp >= 600

@@ -82,6 +82,8 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
     )
     val state: StateFlow<DjUiState> = _state
 
+    private var playbackService = false  // PlaybackService running
+
     init {
         for (d in 0..1) NativeBridge.setKeylock(h, d, _state.value.decks[d].keylock)
         // Poll playback state ~30x/s. Cheap: one JNI call per deck.
@@ -99,6 +101,13 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
                         NativeBridge.setRate(h, d, r)
                         updateDeck(d) { it.copy(tempo = r) }
                     }
+                }
+                // Playing: keep the process alive in the background (notification).
+                val playingNow = _state.value.decks.filter { it.playing }
+                if (playingNow.isNotEmpty() != playbackService) {
+                    playbackService = playingNow.isNotEmpty()
+                    if (playbackService) PlaybackService.start(getApplication(), playingNow.joinToString("、") { it.title.substringBeforeLast('.') })
+                    else PlaybackService.stop(getApplication())
                 }
                 if (++tick % 30 == 0) NativeBridge.collectGarbage(h)
                 delay(33)
@@ -490,6 +499,7 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
     init { mac.startDiscovery() }
 
     override fun onCleared() {
+        PlaybackService.stop(getApplication())
         mac.stopDiscovery()
         super.onCleared()
     }
