@@ -81,6 +81,16 @@ object CrashReporter {
         }
 
         val stage = File(dir, STAGE_FILE)
+        // Reinstalled / force-stopped while working (e.g. build_local.sh --install
+        // during a separation): not a crash, don't report it.
+        if (stage.exists() && sb.isEmpty() && Build.VERSION.SDK_INT >= 30) {
+            val am = ctx.getSystemService(ActivityManager::class.java)
+            val last = am.getHistoricalProcessExitReasons(ctx.packageName, 0, 1).firstOrNull()
+            if (last != null && last.reason in setOf(ApplicationExitInfo.REASON_PACKAGE_UPDATED,
+                    ApplicationExitInfo.REASON_USER_REQUESTED, ApplicationExitInfo.REASON_USER_STOPPED)) {
+                stage.delete()
+            }
+        }
         if (stage.exists()) {
             // A job never finished: either it crashed, or the system killed it.
             if (sb.isEmpty()) sb.append("上次的工作沒有正常結束（可能被系統終止）\n")
