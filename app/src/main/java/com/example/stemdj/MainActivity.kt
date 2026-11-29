@@ -544,7 +544,7 @@ internal fun LyricsBar(i: Int, d: DeckUi, vm: DjViewModel) {
                     val next = l.synced.getOrNull(idx + 1)?.text.orEmpty()
                     if (idx >= 0 && cur != "♪") {
                         Text(karaoke(l.sungPieces(idx, now), MaterialTheme.colorScheme.onSurfaceVariant,
-                            MaterialTheme.colorScheme.primary), style = MaterialTheme.typography.titleMedium, maxLines = 2)
+                            DECK_ACCENT[i % 2]), style = MaterialTheme.typography.titleMedium, maxLines = 2)
                     } else {
                         Text(cur, style = MaterialTheme.typography.titleMedium, maxLines = 2)
                     }
@@ -668,7 +668,7 @@ private fun LyricsDialog(i: Int, d: DeckUi, vm: DjViewModel, onDismiss: () -> Un
                                 Text(
                                     if (k == cur && line.text.isNotBlank())
                                         androidx.compose.ui.text.AnnotatedString(mark) + karaoke(l.sungPieces(k, now),
-                                            MaterialTheme.colorScheme.onSurface, MaterialTheme.colorScheme.primary)
+                                            MaterialTheme.colorScheme.onSurfaceVariant, DECK_ACCENT[i % 2])
                                     else androidx.compose.ui.text.AnnotatedString(mark + line.text.ifBlank { "♪" }),
                                     modifier = Modifier.fillMaxWidth()
                                         .combinedClickable(
