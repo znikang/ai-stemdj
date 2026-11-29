@@ -87,6 +87,16 @@ fun LibraryTab(vm: DjViewModel, onImport: (Int) -> Unit, onLoaded: () -> Unit) {
             FilterChip(selected = state.useMac, onClick = { vm.setUseMac(true) }, enabled = macPaired != null,
                 label = { Text(if (macPaired != null) "Mac（6 軌）" else "Mac（未配對）") })
         }
+        // Separations on this phone (running + waiting), with one button to stop them all.
+        val sep by SeparationStatus.states.collectAsStateWithLifecycle()
+        val busy = sep.values.count { it is SepState.Running }
+        if (busy > 0) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(if (busy > 1) "手機分軌中，還有 ${busy - 1} 首排隊" else "手機分軌中",
+                    style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+                OutlinedButton(onClick = { vm.stopAllSeparations() }) { Text("全部停止") }
+            }
+        }
         if (songs.isEmpty()) {
             Text("還沒有分好的歌。按「匯入到 A／B」選一首，分完就會出現在這裡。",
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -178,7 +188,7 @@ fun MacTab(state: DjUiState, vm: DjViewModel) {
                             Text(j.stage, style = MaterialTheme.typography.bodySmall,
                                 color = if (j.error != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
                         }
-                        if (j.error != null) Text(j.error, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                        if (!j.error.isNullOrEmpty()) Text(j.error, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
                         else if (!j.done) androidx.compose.material3.LinearProgressIndicator(progress = { j.progress }, modifier = Modifier.fillMaxWidth())
                     }
                 }
@@ -269,6 +279,8 @@ private fun MacLibrary(state: DjUiState, vm: DjViewModel, online: Boolean) {
                             color = androidx.compose.ui.graphics.Color(0xFF30A46C))
                         s.done -> Button(onClick = { vm.downloadFromMac(s) }, enabled = online, modifier = Modifier.height(44.dp)) { Text("下載") }
                         s.status == "failed" -> OutlinedButton(onClick = { vm.requestMacSeparate(s) }, enabled = online) { Text("重分") }
+                        s.status == "queued" || s.status == "separating" ->
+                            OutlinedButton(onClick = { vm.stopMacSong(s) }, enabled = online) { Text("停止") }
                         else -> {}
                     }
                 }

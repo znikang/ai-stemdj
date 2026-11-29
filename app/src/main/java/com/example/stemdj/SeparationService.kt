@@ -57,6 +57,9 @@ class SeparationService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val queue = Channel<Job>(Channel.UNLIMITED)
     private val cancelRequested = AtomicBoolean(false)
+    @Volatile private var currentKey: String? = null
+    private val queuedKeys = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val cancelledKeys = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     @Volatile private var lastStartId = 0
     private val pending = AtomicInteger(0)  // touched by main + worker threads
     private var lastNotifiedPct = -1
@@ -66,14 +69,29 @@ class SeparationService : Service() {
     override fun onCreate() {
         super.onCreate()
         createChannel()
-        scope.launch { for (job in queue) runJob(job) }
+        scope.launch {
+            for (job in queue) {
+                queuedKeys.remove(job.key)
+                if (cancelledKeys.remove(job.key)) { finishOne(); continue }  // stopped while waiting
+                runJob(job)
+            }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         lastStartId = startId
-        if (intent?.action == ACTION_CANCEL) {
-            cancelRequested.set(true)
-            NativeBridge.cancelSeparation(StemDJApp.instance.native)
+        if (intent != null && (intent.action == ACTION_CANCEL || intent.action == ACTION_CANCEL_ALL)) {
+            val only = intent.getStringExtra(EXTRA_STATUS_KEY)
+            val waiting = if (intent.action == ACTION_CANCEL_ALL) queuedKeys.toList()
+                else listOfNotNull(only?.takeIf { it != currentKey && it in queuedKeys })
+            for (k in waiting) {
+                cancelledKeys.add(k)
+                SeparationStatus.set(k, SepState.Failed("已取消"))
+            }
+            if (intent.action == ACTION_CANCEL_ALL || only == null || only == currentKey) {
+                cancelRequested.set(true)
+                NativeBridge.cancelSeparation(StemDJApp.instance.native)
+            }
             if (pending.get() == 0) stopSelf(startId)
             return START_NOT_STICKY
         }
@@ -94,6 +112,8 @@ class SeparationService : Service() {
             return START_NOT_STICKY
         }
         pending.incrementAndGet()
+        cancelledKeys.remove(key)  // queued again after being stopped
+        queuedKeys.add(key)
         SeparationStatus.set(key, SepState.Running("排隊中", 0f))
         queue.trySend(Job(uri, songKey, key, intent.getStringExtra(EXTRA_TITLE) ?: "", engine))
         return START_NOT_STICKY
@@ -103,6 +123,7 @@ class SeparationService : Service() {
         val app = StemDJApp.instance
         val repo = app.repo
         cancelRequested.set(false)
+        currentKey = job.key
         lastNotifiedPct = -1
         val wakeLock = (getSystemService(POWER_SERVICE) as PowerManager)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "StemDJ:separation")
@@ -125,6 +146,7 @@ class SeparationService : Service() {
             report(if (job.engine.isNpu) "NPU 準備模型（第一次要編譯，可能需要幾分鐘）" else "載入模型", 0f)
             val model = repo.ensureModel(job.engine)
             val npuConfig = if (job.engine.isNpu) Settings.npuConfig(this, job.engine) ?: "" else ""
+            if (cancelRequested.get()) throw CancellationException()
             NativeBridge.loadModel(app.native, job.engine.id, model.path, npuConfig)?.let { error(it) }
             val engineInfo = if (job.engine == Engine.DEMUCS_CPP) "" else NativeBridge.engineInfo(app.native)
             // Say where it actually runs: the NPU engine may have fallen back to the CPU.
@@ -153,13 +175,18 @@ class SeparationService : Service() {
         } catch (e: Exception) {
             SeparationStatus.set(job.key, SepState.Failed(e.message ?: e.javaClass.simpleName))
         } finally {
+            currentKey = null
             CrashReporter.clearBreadcrumb(this)
             inputWav.delete()
             if (wakeLock.isHeld) wakeLock.release()
-            if (pending.decrementAndGet() <= 0) {
-                ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
-                stopSelf(lastStartId) // no-op if a newer job arrived meanwhile
-            }
+            finishOne()
+        }
+    }
+
+    private fun finishOne() {
+        if (pending.decrementAndGet() <= 0) {
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+            stopSelf(lastStartId) // no-op if a newer job arrived meanwhile
         }
     }
 
@@ -216,19 +243,26 @@ class SeparationService : Service() {
             Intent(this, SeparationService::class.java).setAction(ACTION_CANCEL),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
+        val cancelAll = PendingIntent.getService(
+            this, 2,
+            Intent(this, SeparationService::class.java).setAction(ACTION_CANCEL_ALL),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
         val open = PendingIntent.getActivity(
             this, 0, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
+        val waiting = queuedKeys.size
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_download)
-            .setContentTitle("StemDJ 分軌")
+            .setContentTitle(if (waiting > 0) "StemDJ 分軌（還有 $waiting 首排隊）" else "StemDJ 分軌")
             .setContentText(text)
             .setProgress(100, (progress * 100).toInt(), false)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(open)
-            .addAction(0, "取消", cancel)
+            .addAction(0, "取消這首", cancel)
+            .apply { if (waiting > 0) addAction(0, "全部停止", cancelAll) }
             .build()
     }
 
@@ -236,6 +270,8 @@ class SeparationService : Service() {
         private const val CHANNEL_ID = "separation"
         private const val NOTIFICATION_ID = 42
         private const val ACTION_CANCEL = "com.example.stemdj.CANCEL"
+        private const val ACTION_CANCEL_ALL = "com.example.stemdj.CANCEL_ALL"
+        private const val EXTRA_STATUS_KEY = "status_key"
         private const val EXTRA_KEY = "key"
         private const val EXTRA_TITLE = "title"
         private const val EXTRA_ENGINE = "engine"
@@ -253,6 +289,17 @@ class SeparationService : Service() {
 
         fun cancelCurrent(context: Context) {
             context.startService(Intent(context, SeparationService::class.java).setAction(ACTION_CANCEL))
+        }
+
+        /** Stops one song: removed from the queue if it is waiting, cancelled if it is running. */
+        fun cancel(context: Context, songKey: String, engine: Engine) {
+            context.startService(Intent(context, SeparationService::class.java).setAction(ACTION_CANCEL)
+                .putExtra(EXTRA_STATUS_KEY, StemRepository.statusKey(songKey, engine)))
+        }
+
+        /** Stops the running song and empties the queue. */
+        fun cancelAll(context: Context) {
+            context.startService(Intent(context, SeparationService::class.java).setAction(ACTION_CANCEL_ALL))
         }
     }
 }

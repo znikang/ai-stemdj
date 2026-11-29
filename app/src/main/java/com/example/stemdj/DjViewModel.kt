@@ -7,6 +7,7 @@ import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -149,7 +150,9 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
                             if (mixOnly) stemsArrived(d, key, engine, s.seconds) else loadDeck(d, key, engine, s.seconds)
                         }
                         is SepState.Failed ->
-                            if (mixOnly) updateDeck(d) { it.copy(sepRunning = false, stage = "分軌失敗：${s.message}") }
+                            if (mixOnly) updateDeck(d) {
+                                it.copy(sepRunning = false, stage = if (s.message == "已取消") "已停止分軌" else "分軌失敗：${s.message}")
+                            }
                             else updateDeck(d) { it.copy(status = DeckStatus.Error, error = s.message) }
                         null -> {}
                     }
@@ -413,7 +416,8 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
     /** Imports [uri] into [deck], separating with [engine] (default: the selected one). */
     fun setUseMac(on: Boolean) = _state.update { it.copy(useMac = on) }
 
-    fun importTrack(deck: Int, uri: Uri, engineArg: Engine? = null) {
+    /** [separate]: split after loading (false = just play the original; null = the setting). */
+    fun importTrack(deck: Int, uri: Uri, engineArg: Engine? = null, separate: Boolean? = null) {
         val engine = engineArg ?: if (_state.value.useMac) Engine.MAC else _state.value.engine
         // NPU not set up yet: the song still plays, it just isn't separated automatically.
         val npuMissing = engine.isNpu && Settings.npuConfig(getApplication(), engine) == null
@@ -433,7 +437,7 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
                     loadMix(deck, key, uri)
                     if (npuMissing) {
                         updateDeckIf(deck, key) { it.copy(stage = "NPU 還沒設定：到「設定」按「測試 NPU」，或換 CPU / Mac 再按「分軌」") }
-                    } else if (Settings.autoSeparate(getApplication())) startSeparation(deck)
+                    } else if (separate ?: Settings.autoSeparate(getApplication())) startSeparation(deck)
                 }
             } catch (e: Exception) {
                 updateDeck(deck) { it.copy(status = DeckStatus.Error, error = e.message ?: "無法讀取檔案") }
@@ -441,7 +445,31 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun cancelSeparation() = SeparationService.cancelCurrent(getApplication())
+    /** Stops this deck's separation, whether it is waiting in the queue or running. It keeps playing the original. */
+    fun stopSeparation(deck: Int) {
+        val d = _state.value.decks[deck]
+        val key = d.key ?: return
+        val engine = d.engine ?: return
+        if (engine.isMac) stopMacJob(key)
+        else SeparationService.cancel(getApplication(), key, engine)
+        updateDeckIf(deck, key) {
+            if (it.mixOnly) it.copy(sepRunning = false, stage = "已停止分軌")
+            else DeckUi()  // nothing to play without the stems
+        }
+    }
+
+    /** Stops every separation on this phone (running + queued) and the Mac jobs started from here. */
+    fun stopAllSeparations() {
+        SeparationService.cancelAll(getApplication())
+        for (k in macRuns.keys.toList()) stopMacJob(k)
+        for (d in 0..1) updateDeck(d) {
+            when {
+                it.mixOnly && it.sepRunning -> it.copy(sepRunning = false, stage = "已停止分軌")
+                it.status == DeckStatus.Separating -> DeckUi()
+                else -> it
+            }
+        }
+    }
 
     /** Decodes the original file (cached as mix.wav) and puts it on the deck as one track. */
     private suspend fun loadMix(deck: Int, key: String, uri: Uri) {
@@ -582,6 +610,16 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** Stops a song in the Mac's queue (or the one it is separating). */
+    fun stopMacSong(s: MacSong) {
+        macRuns.remove("mac-" + s.id)?.job?.cancel()
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { mac.cancelJob(s.id) }
+            delay(500)
+            refreshMacSongs()
+        }
+    }
+
     fun requestMacSeparate(s: MacSong) {
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { mac.requestSeparate(s.id) }
@@ -598,12 +636,26 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
         s.copy(macJobs = (s.macJobs.filterNot { it.key == job.key } + job).takeLast(20))
     }
 
+    /** Mac separations started from this phone: song key -> (coroutine, Mac job id once uploaded). */
+    private class MacRun(val job: kotlinx.coroutines.Job) { @Volatile var macId: String? = null }
+    private val macRuns = java.util.concurrent.ConcurrentHashMap<String, MacRun>()
+
+    private fun stopMacJob(key: String) {
+        val run = macRuns.remove(key) ?: return
+        run.job.cancel()
+        // Tell the Mac too (takes it out of its queue / stops it).
+        run.macId?.let { id -> viewModelScope.launch(Dispatchers.IO) { runCatching { mac.cancelJob(id) } } }
+    }
+
     /** Upload -> BS-RoFormer SW on the Mac -> download the 6 stems -> load the deck. */
     private fun separateOnMac(deck: Int, key: String, uri: Uri, title: String) {
-        viewModelScope.launch(Dispatchers.IO) {
+        macRuns.remove(key)?.job?.cancel()
+        lateinit var run: MacRun
+        val job = viewModelScope.launch(Dispatchers.IO, start = kotlinx.coroutines.CoroutineStart.LAZY) {
             val t0 = System.nanoTime()
             try {
-                val macId = mac.separate(uri, title, repo.stemDir(key, Engine.MAC)) { stage, p ->
+                val macId = mac.separate(uri, title, repo.stemDir(key, Engine.MAC), onJobId = { run.macId = it }) { stage, p ->
+                    ensureActive()  // stopped: abort the upload / wait right here
                     setMacJob(MacJob(key, title, stage, p))
                     updateDeckIf(deck, key) {
                         if (it.mixOnly) it.copy(stage = stage, progress = p)
@@ -618,6 +670,9 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
                     if (now.mixOnly) stemsArrived(deck, key, Engine.MAC, secs) else loadDeck(deck, key, Engine.MAC, secs)
                 }
                 refreshLibrary()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                setMacJob(MacJob(key, title, "已停止", 0f, error = ""))
+                throw e
             } catch (e: Exception) {
                 val msg = e.message ?: "Mac 連線失敗"
                 setMacJob(MacJob(key, title, "失敗", 0f, error = msg))
@@ -627,6 +682,10 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
         }
+        run = MacRun(job)
+        macRuns[key] = run
+        job.invokeOnCompletion { macRuns.remove(key, run) }
+        job.start()
     }
 
     // ---------------------------------------------------------------- library

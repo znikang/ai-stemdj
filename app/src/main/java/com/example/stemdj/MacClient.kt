@@ -108,7 +108,7 @@ class MacClient(private val context: Context) {
      * Sends [uri] to the Mac, waits for BS-RoFormer SW and downloads the stems
      * (drums bass other vocals guitar piano .wav) into [outDir].
      */
-    suspend fun separate(uri: Uri, title: String, outDir: File, onStage: (String, Float) -> Unit): String {
+    suspend fun separate(uri: Uri, title: String, outDir: File, onJobId: (String) -> Unit = {}, onStage: (String, Float) -> Unit): String {
         val mac = pairedAddress() ?: throw IOException("還沒有配對 Mac（到「Mac」分頁配對）")
         // 1. upload
         onStage("上傳到 ${mac.name}", 0f)
@@ -132,6 +132,7 @@ class MacClient(private val context: Context) {
             }
         } ?: throw IOException("讀不了檔案")
         val id = JSONObject(readResponse(c)).getString("id")
+        onJobId(id)
 
         // 2. wait
         var stems: List<String> = emptyList()
@@ -208,6 +209,12 @@ class MacClient(private val context: Context) {
     }
 
     /** Lyrics the Mac made for job [id] (Whisper-aligned), if any yet. */
+    /** Takes a job out of the Mac's queue, or stops it if it is separating. */
+    fun cancelJob(id: String) {
+        val mac = pairedAddress() ?: return
+        request(mac, "POST", "/jobs/$id/cancel")
+    }
+
     fun lyrics(id: String): MacLyrics = runCatching {
         val mac = pairedAddress() ?: return MacLyrics.Offline
         val c = open(mac, "GET", "/jobs/$id/lyrics")

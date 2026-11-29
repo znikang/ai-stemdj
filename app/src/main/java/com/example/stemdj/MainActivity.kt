@@ -161,6 +161,8 @@ fun DjScreen(vm: DjViewModel = viewModel()) {
     val state by vm.state.collectAsStateWithLifecycle()
     val context = androidx.compose.ui.platform.LocalContext.current
 
+    // What the deck's 匯入 menu chose for the file being picked (null = the setting).
+    val pickSeparate = remember { arrayOfNulls<Boolean>(2) }
     val pickers = (0..1).map { deck ->
         rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
             if (uri != null) {
@@ -168,7 +170,7 @@ fun DjScreen(vm: DjViewModel = viewModel()) {
                 runCatching {
                     context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }
-                vm.importTrack(deck, uri)
+                vm.importTrack(deck, uri, separate = pickSeparate[deck])
             }
         }
     }
@@ -189,7 +191,8 @@ fun DjScreen(vm: DjViewModel = viewModel()) {
     val conf = androidx.compose.ui.platform.LocalConfiguration.current
     val wide = conf.screenWidthDp >= 600
     var tab by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(0) }
-    val importTo: (Int) -> Unit = { deck -> pickers[deck].launch(arrayOf("audio/*")) }
+    val importTo: (Int) -> Unit = { deck -> pickSeparate[deck] = null; pickers[deck].launch(arrayOf("audio/*")) }
+    val importWith: (Int, Boolean) -> Unit = { deck, sep -> pickSeparate[deck] = sep; pickers[deck].launch(arrayOf("audio/*")) }
 
     Scaffold(
         bottomBar = {
@@ -224,7 +227,7 @@ fun DjScreen(vm: DjViewModel = viewModel()) {
             }
             androidx.compose.foundation.layout.Box(Modifier.weight(1f).fillMaxWidth()) {
                 when (tab) {
-                    0 -> if (wide) DjLandscape(state, vm, importTo) else DjPortrait(state, vm, importTo)
+                    0 -> if (wide) DjLandscape(state, vm, importWith) else DjPortrait(state, vm, importWith)
                     1 -> LibraryTab(vm, importTo, onLoaded = { tab = 0 })
                     2 -> MacTab(state, vm)
                     else -> SettingsTab(state, vm)
@@ -309,13 +312,13 @@ internal fun MiniPlayer(state: DjUiState, vm: DjViewModel, onOpen: () -> Unit) {
 
 /** Folded phone: the two decks stacked, crossfader below. */
 @Composable
-private fun DjPortrait(state: DjUiState, vm: DjViewModel, importTo: (Int) -> Unit) {
+private fun DjPortrait(state: DjUiState, vm: DjViewModel, importTo: (Int, Boolean) -> Unit) {
     Column(
         Modifier.fillMaxSize().padding(12.dp).verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         state.decks.forEachIndexed { i, deck ->
-            DeckCard(i, deck, state.engine, vm, onImport = { importTo(i) })
+            DeckCard(i, deck, state.engine, vm, onImport = { importTo(i, it) })
         }
         Card(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(12.dp)) {
@@ -402,7 +405,7 @@ internal fun EngineSelector(state: DjUiState, vm: DjViewModel) {
 }
 
 @Composable
-private fun DeckCard(index: Int, d: DeckUi, current: Engine, vm: DjViewModel, onImport: () -> Unit) {
+private fun DeckCard(index: Int, d: DeckUi, current: Engine, vm: DjViewModel, onImport: (Boolean) -> Unit) {
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -418,7 +421,7 @@ private fun DeckCard(index: Int, d: DeckUi, current: Engine, vm: DjViewModel, on
                     TextButton(onClick = { showExport = true }) { Text("匯出") }
                     if (showExport) ExportDialog(index, d, vm) { showExport = false }
                 }
-                TextButton(onClick = onImport, enabled = d.status != DeckStatus.Separating) { Text("匯入") }
+                ImportButton(vm, enabled = d.status != DeckStatus.Separating, outlined = false, onImport = onImport)
             }
 
             when (d.status) {
@@ -427,7 +430,7 @@ private fun DeckCard(index: Int, d: DeckUi, current: Engine, vm: DjViewModel, on
                     LinearProgressIndicator(progress = { d.progress }, modifier = Modifier.fillMaxWidth())
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text("${d.stage} ${(d.progress * 100).toInt()}%", Modifier.weight(1f))
-                        TextButton(onClick = vm::cancelSeparation) { Text("取消") }
+                        TextButton(onClick = { vm.stopSeparation(index) }) { Text("停止") }
                     }
                     Text("可以離開 app，分軌會在背景繼續", style = MaterialTheme.typography.bodySmall)
                 }
@@ -525,6 +528,31 @@ private fun ExportDialog(index: Int, d: DeckUi, vm: DjViewModel, onDismiss: () -
         },
         confirmButton = { TextButton(onClick = onDismiss) { Text("關閉") } },
     )
+}
+
+/**
+ * 匯入 on a deck: pick a file to just play (no separation; 「分軌」 later), or to
+ * play and separate in the background.
+ */
+@Composable
+internal fun ImportButton(vm: DjViewModel, enabled: Boolean, outlined: Boolean, onImport: (Boolean) -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    val state by vm.state.collectAsStateWithLifecycle()
+    Box {
+        if (outlined) OutlinedButton(onClick = { open = true }, enabled = enabled, modifier = Modifier.height(44.dp),
+            contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp)) { Text("匯入") }
+        else TextButton(onClick = { open = true }, enabled = enabled) { Text("匯入") }
+        androidx.compose.material3.DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            androidx.compose.material3.DropdownMenuItem(
+                text = { Text("只播原曲（不分軌）") },
+                onClick = { open = false; onImport(false) },
+            )
+            androidx.compose.material3.DropdownMenuItem(
+                text = { Text(if (state.useMac) "匯入並分軌（Mac 6 軌）" else "匯入並分軌（手機 ${state.engine.stems} 軌）") },
+                onClick = { open = false; onImport(true) },
+            )
+        }
+    }
 }
 
 /** Current + next lyric line, following the deck's position (track time, so tempo and keylock don't matter). */

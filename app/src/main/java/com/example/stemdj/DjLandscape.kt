@@ -91,7 +91,7 @@ internal fun MixOnlyBar(i: Int, d: DeckUi, vm: DjViewModel, modifier: Modifier) 
             d.stemsReady -> Button(onClick = { vm.switchToStems(i) }, modifier = Modifier.height(44.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = DECK_ACCENT[i])) { Text("切換到分軌", color = Color(0xFF0F1115)) }
             !d.sepRunning -> OutlinedButton(onClick = { vm.startSeparation(i) }, modifier = Modifier.height(44.dp)) { Text("分軌") }
-            else -> {}
+            else -> OutlinedButton(onClick = { vm.stopSeparation(i) }, modifier = Modifier.height(44.dp)) { Text("停止") }
         }
     }
 }
@@ -109,11 +109,11 @@ internal val DECK_ACCENT = listOf(Color(0xFF5B8CFF), Color(0xFF4CC38A))
  * the thumbs holding the phone.
  */
 @Composable
-fun DjLandscape(state: DjUiState, vm: DjViewModel, onImport: (Int) -> Unit) {
+fun DjLandscape(state: DjUiState, vm: DjViewModel, onImport: (Int, Boolean) -> Unit) {
     Row(Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        DeckPanel(0, state.decks[0], state.engine, vm, mirrored = false, onImport = { onImport(0) }, modifier = Modifier.weight(1f).fillMaxHeight())
+        DeckPanel(0, state.decks[0], state.engine, vm, mirrored = false, onImport = { onImport(0, it) }, modifier = Modifier.weight(1f).fillMaxHeight())
         MixerPanel(state, vm, Modifier.width(150.dp).fillMaxHeight())
-        DeckPanel(1, state.decks[1], state.engine, vm, mirrored = true, onImport = { onImport(1) }, modifier = Modifier.weight(1f).fillMaxHeight())
+        DeckPanel(1, state.decks[1], state.engine, vm, mirrored = true, onImport = { onImport(1, it) }, modifier = Modifier.weight(1f).fillMaxHeight())
     }
 }
 
@@ -129,7 +129,7 @@ private fun MirrorRow(mirrored: Boolean, modifier: Modifier = Modifier, gap: Int
 
 @Composable
 private fun DeckPanel(i: Int, d: DeckUi, current: Engine, vm: DjViewModel, mirrored: Boolean,
-                      onImport: () -> Unit, modifier: Modifier) {
+                      onImport: (Boolean) -> Unit, modifier: Modifier) {
     Card(modifier, shape = RoundedCornerShape(20.dp)) {
         Column(Modifier.fillMaxSize().padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             // Header (one line): letter, title, remaining time, import.
@@ -142,8 +142,7 @@ private fun DeckPanel(i: Int, d: DeckUi, current: Engine, vm: DjViewModel, mirro
                 },
                 { if (d.status == DeckStatus.Ready) Text("-" + fmt((d.duration - d.position).coerceAtLeast(0f)), style = MaterialTheme.typography.titleLarge) },
                 {
-                    OutlinedButton(onClick = onImport, enabled = d.status != DeckStatus.Separating, modifier = Modifier.height(44.dp),
-                        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp)) { Text("匯入") }
+                    ImportButton(vm, enabled = d.status != DeckStatus.Separating, outlined = true, onImport = onImport)
                 },
             )
             when (d.status) {
@@ -151,7 +150,7 @@ private fun DeckPanel(i: Int, d: DeckUi, current: Engine, vm: DjViewModel, mirro
                 DeckStatus.Separating -> {
                     LinearProgressIndicator(progress = { d.progress }, modifier = Modifier.fillMaxWidth())
                     Text("${d.stage} ${(d.progress * 100).toInt()}%")
-                    TextButton(onClick = { vm.cancelSeparation() }) { Text("取消") }
+                    TextButton(onClick = { vm.stopSeparation(i) }) { Text("停止") }
                 }
                 DeckStatus.Loading -> { LinearProgressIndicator(Modifier.fillMaxWidth()); Text(d.stage) }
                 DeckStatus.Error -> Text("錯誤：${d.error}", color = MaterialTheme.colorScheme.error)
