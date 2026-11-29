@@ -1,6 +1,12 @@
 package com.example.stemdj
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -64,7 +70,7 @@ private val PAD_PADDING = androidx.compose.foundation.layout.PaddingValues(horiz
 
 /** One platter turn = 1.8 s of audio (33 1/3 rpm), like a real record. */
 private const val SECONDS_PER_TURN = 1.8f
-private val DECK_ACCENT = listOf(Color(0xFF5B8CFF), Color(0xFF4CC38A))
+internal val DECK_ACCENT = listOf(Color(0xFF5B8CFF), Color(0xFF4CC38A))
 
 /**
  * Unfolded Fold in landscape: Deck A on the left, Deck B on the right (mirrored),
@@ -94,24 +100,23 @@ private fun MirrorRow(mirrored: Boolean, modifier: Modifier = Modifier, gap: Int
 private fun DeckPanel(i: Int, d: DeckUi, current: Engine, vm: DjViewModel, mirrored: Boolean,
                       onImport: () -> Unit, modifier: Modifier) {
     Card(modifier, shape = RoundedCornerShape(20.dp)) {
-        Column(Modifier.fillMaxSize().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            // Header: letter, title, remaining time, import.
-            MirrorRow(mirrored, Modifier.fillMaxWidth(), 10,
+        Column(Modifier.fillMaxSize().padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            // Header (one line): letter, title, remaining time, import.
+            MirrorRow(mirrored, Modifier.fillMaxWidth().height(44.dp), 8,
                 { Text(if (i == 0) "A" else "B", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = DECK_ACCENT[i]) },
                 {
-                    Column(Modifier.weight(1f)) {
-                        Text(d.title.ifEmpty { "（空）" }, style = MaterialTheme.typography.titleMedium, maxLines = 1,
-                            textAlign = if (mirrored) TextAlign.End else TextAlign.Start, modifier = Modifier.fillMaxWidth())
-                        Text(d.engine?.label.orEmpty(), style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1,
-                            textAlign = if (mirrored) TextAlign.End else TextAlign.Start, modifier = Modifier.fillMaxWidth())
-                    }
+                    Text(d.title.ifEmpty { "（空）" }, style = MaterialTheme.typography.titleMedium, maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = if (mirrored) TextAlign.End else TextAlign.Start, modifier = Modifier.weight(1f))
                 },
                 { if (d.status == DeckStatus.Ready) Text("-" + fmt((d.duration - d.position).coerceAtLeast(0f)), style = MaterialTheme.typography.titleLarge) },
-                { TextButton(onClick = onImport, enabled = d.status != DeckStatus.Separating) { Text("匯入") } },
+                {
+                    OutlinedButton(onClick = onImport, enabled = d.status != DeckStatus.Separating, modifier = Modifier.height(44.dp),
+                        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp)) { Text("匯入") }
+                },
             )
             when (d.status) {
-                DeckStatus.Empty -> Text("按「匯入」選一首歌", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                DeckStatus.Empty -> Text("按「匯入」選一首歌，或到「曲庫」挑", color = MaterialTheme.colorScheme.onSurfaceVariant)
                 DeckStatus.Separating -> {
                     LinearProgressIndicator(progress = { d.progress }, modifier = Modifier.fillMaxWidth())
                     Text("${d.stage} ${(d.progress * 100).toInt()}%")
@@ -125,32 +130,32 @@ private fun DeckPanel(i: Int, d: DeckUi, current: Engine, vm: DjViewModel, mirro
     }
 }
 
+/**
+ * Laid out for thumbs on the unfolded screen (~330 × 490 dp per deck): every
+ * control at least 44 dp tall, lyrics moved to the top bar, solo on long-press
+ * of a stem pad instead of 6 tiny S buttons.
+ */
 @Composable
 private fun androidx.compose.foundation.layout.ColumnScope.ReadyDeck(i: Int, d: DeckUi, current: Engine, vm: DjViewModel, mirrored: Boolean) {
-    Slider(
-        value = if (d.duration > 0) (d.position / d.duration).coerceIn(0f, 1f) else 0f,
-        onValueChange = { vm.seek(i, it) },
-    )
-    LyricsBar(i, d, vm)
+    // Position: tap or drag anywhere on the bar (taller than a slider's thumb).
+    SeekBar(d, DECK_ACCENT[i], onSeek = { vm.seek(i, it) }, modifier = Modifier.fillMaxWidth().height(28.dp))
 
-    // Tempo fader (outer edge) + jog wheel.
     var range by remember { mutableStateOf(0.08f) }
     var scratchMode by remember { mutableStateOf(true) }
-    MirrorRow(mirrored, Modifier.fillMaxWidth().weight(1f), 12,
+    MirrorRow(mirrored, Modifier.fillMaxWidth().weight(1f), 10,
         {
-            // Kept short so the fader gets the height: on the unfolded inner screen in
-            // landscape the deck only has ~170 dp left here.
-            Column(Modifier.width(76.dp).fillMaxHeight(), horizontalAlignment = Alignment.CenterHorizontally,
+            // Tempo (outer edge, under the thumb). Tap the readout to go back to 0 %.
+            Column(Modifier.width(64.dp).fillMaxHeight(), horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                // Tap the readout to go back to 0 %.
-                Text(String.format(Locale.US, "%+.1f%%", (d.tempo - 1f) * 100), style = MaterialTheme.typography.titleSmall,
-                    modifier = Modifier.clickable { vm.setTempo(i, 1f) }.padding(vertical = 2.dp))
+                Box(Modifier.fillMaxWidth().height(32.dp).clickable { vm.setTempo(i, 1f) }, contentAlignment = Alignment.Center) {
+                    Text(String.format(Locale.US, "%+.1f%%", (d.tempo - 1f) * 100), style = MaterialTheme.typography.titleSmall)
+                }
                 // CDJ convention: towards you (down) = faster.
                 VerticalFader(
                     value = d.tempo.coerceIn(1f - range, 1f + range), valueRange = (1f - range)..(1f + range),
                     onValueChange = { vm.setTempo(i, it) }, topIsMax = false,
                     description = "Deck ${if (i == 0) "A" else "B"} 速度",
-                    modifier = Modifier.width(52.dp).weight(1f),
+                    modifier = Modifier.fillMaxWidth().weight(1f),
                     centerMark = true,
                 )
                 OutlinedButton(
@@ -159,47 +164,30 @@ private fun androidx.compose.foundation.layout.ColumnScope.ReadyDeck(i: Int, d: 
                         val c = d.tempo.coerceIn(1f - range, 1f + range)
                         if (c != d.tempo) vm.setTempo(i, c)
                     },
-                    modifier = Modifier.height(36.dp),
-                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 6.dp),
+                    modifier = Modifier.fillMaxWidth().height(44.dp),
+                    contentPadding = androidx.compose.foundation.layout.PaddingValues(0.dp),
                 ) { Text("±${(range * 100).toInt()}%") }
             }
         },
         {
             Column(Modifier.weight(1f).fillMaxHeight(), horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically)) {
-                // Square that fits the space left (height first): a full-width square
-                // was taller than the space and drew over the lyrics and the chips.
-                JogWheel(i, d, vm, scratchMode, Modifier.weight(1f).aspectRatio(1f, matchHeightConstraintsFirst = true))
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    FilterChip(selected = d.keylock, onClick = { vm.setKeylock(i, !d.keylock) }, label = { Text("Keylock") })
-                    FilterChip(selected = scratchMode, onClick = { scratchMode = true }, label = { Text("刮盤") })
-                    FilterChip(selected = !scratchMode, onClick = { scratchMode = false }, label = { Text("微調") })
+                verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                // Square that fits the space left (height first).
+                Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    JogWheel(i, d, vm, scratchMode, Modifier.aspectRatio(1f, matchHeightConstraintsFirst = true))
+                }
+                Row(Modifier.fillMaxWidth().height(44.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    ToggleBox(if (scratchMode) "轉盤：刮盤" else "轉盤：微調", scratchMode, Modifier.weight(1f)) { scratchMode = !scratchMode }
+                    ToggleBox("Keylock", d.keylock, Modifier.weight(1f)) { vm.setKeylock(i, !d.keylock) }
                 }
             }
         },
     )
 
-    // Stem pads (3 per row) with a small solo button each.
+    // Stem pads, 3 per row: tap = mute / unmute, long-press = solo.
     for (row in (0 until d.stems).chunked(3)) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            for (s in row) {
-                Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    val on = !d.muted[s]
-                    val mod = Modifier.weight(1f).height(52.dp)
-                    if (on) {
-                        Button(onClick = { vm.toggleMute(i, s) }, modifier = mod, shape = RoundedCornerShape(12.dp),
-                            contentPadding = PAD_PADDING,
-                            colors = ButtonDefaults.buttonColors(containerColor = STEM_COLORS[s])) { Text(STEM_LABELS[s], maxLines = 1, softWrap = false) }
-                    } else {
-                        OutlinedButton(onClick = { vm.toggleMute(i, s) }, modifier = mod, shape = RoundedCornerShape(12.dp),
-                            contentPadding = PAD_PADDING) {
-                            Text(STEM_LABELS[s], maxLines = 1, softWrap = false)
-                        }
-                    }
-                    FilterChip(selected = d.solo[s], onClick = { vm.toggleSolo(i, s) }, label = { Text("S") },
-                        modifier = Modifier.height(52.dp))
-                }
-            }
+        Row(Modifier.fillMaxWidth().height(52.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            for (s in row) StemPad(i, s, d, vm, Modifier.weight(1f).fillMaxHeight())
             repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
         }
     }
@@ -207,17 +195,92 @@ private fun androidx.compose.foundation.layout.ColumnScope.ReadyDeck(i: Int, d: 
     // CUE outside, PLAY inside.
     MirrorRow(mirrored, Modifier.fillMaxWidth(), 10,
         {
-            OutlinedButton(onClick = { vm.cue(i) }, modifier = Modifier.weight(1f).height(64.dp), shape = RoundedCornerShape(16.dp)) {
+            OutlinedButton(onClick = { vm.cue(i) }, modifier = Modifier.weight(1f).height(60.dp), shape = RoundedCornerShape(16.dp)) {
                 Text("CUE", style = MaterialTheme.typography.titleMedium, color = Color(0xFFF5A524))
             }
         },
         {
-            Button(onClick = { vm.togglePlay(i) }, modifier = Modifier.weight(1f).height(64.dp), shape = RoundedCornerShape(16.dp),
+            Button(onClick = { vm.togglePlay(i) }, modifier = Modifier.weight(1f).height(60.dp), shape = RoundedCornerShape(16.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = DECK_ACCENT[i])) {
                 Text(if (d.playing) "暫停" else "播放", style = MaterialTheme.typography.titleMedium, color = Color(0xFF0F1115))
             }
         },
     )
+}
+
+/** Big on/off box (the Material chips are only 32 dp tall). */
+@Composable
+internal fun ToggleBox(label: String, on: Boolean, modifier: Modifier, onClick: () -> Unit) {
+    val shape = RoundedCornerShape(12.dp)
+    Box(
+        modifier
+            .fillMaxHeight()
+            .clip(shape)
+            .background(if (on) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent)
+            .border(1.dp, if (on) Color.Transparent else MaterialTheme.colorScheme.outline, shape)
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(label, maxLines = 1, softWrap = false, style = MaterialTheme.typography.labelLarge,
+            color = if (on) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+/** Stem pad: tap mutes / unmutes, long-press solos (white frame + 「獨奏」). */
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+@Composable
+internal fun StemPad(i: Int, s: Int, d: DeckUi, vm: DjViewModel, modifier: Modifier) {
+    val on = !d.muted[s]
+    val solo = d.solo[s]
+    val haptic = androidx.compose.ui.platform.LocalHapticFeedback.current
+    val shape = RoundedCornerShape(12.dp)
+    Box(
+        modifier
+            .clip(shape)
+            .background(if (on) STEM_COLORS[s] else STEM_COLORS[s].copy(alpha = 0.18f))
+            .border(if (solo) 3.dp else 1.dp, if (solo) Color.White else STEM_COLORS[s].copy(alpha = if (on) 0f else 0.7f), shape)
+            .combinedClickable(
+                onClick = { vm.toggleMute(i, s) },
+                onLongClick = {
+                    haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
+                    vm.toggleSolo(i, s)
+                },
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(STEM_LABELS[s], maxLines = 1, softWrap = false, style = MaterialTheme.typography.titleSmall,
+                color = if (on) Color(0xFF0F1115) else MaterialTheme.colorScheme.onSurfaceVariant)
+            if (solo) Text("獨奏", style = MaterialTheme.typography.labelSmall, color = if (on) Color(0xFF0F1115) else Color.White)
+        }
+    }
+}
+
+/** Progress bar you can tap or drag along to jump; played part in the deck colour. */
+@Composable
+internal fun SeekBar(d: DeckUi, accent: Color, onSeek: (Float) -> Unit, modifier: Modifier) {
+    val seek by rememberUpdatedState(onSeek)
+    Canvas(
+        modifier
+            .semantics { contentDescription = "播放位置" }
+            .pointerInput(Unit) { detectTapGestures { seek((it.x / size.width).coerceIn(0f, 1f)) } }
+            .pointerInput(Unit) {
+                detectHorizontalDragGestures { change, _ -> change.consume(); seek((change.position.x / size.width).coerceIn(0f, 1f)) }
+            },
+    ) {
+        if (size.width < 2f || size.height < 2f) return@Canvas
+        val f = if (d.duration > 0) (d.position / d.duration).coerceIn(0f, 1f) else 0f
+        val barH = size.height * 0.45f
+        val top = (size.height - barH) / 2f
+        drawRoundRect(Color(0xFF2C313B), topLeft = Offset(0f, top), size = Size(size.width, barH), cornerRadius = CornerRadius(barH / 2, barH / 2))
+        drawRoundRect(accent.copy(alpha = 0.8f), topLeft = Offset(0f, top), size = Size(size.width * f, barH), cornerRadius = CornerRadius(barH / 2, barH / 2))
+        drawRect(Color.White, topLeft = Offset(size.width * f - 2f, 0f), size = Size(4f, size.height))
+        // CUE point
+        if (d.duration > 0 && d.cue > 0f) {
+            val x = size.width * (d.cue / d.duration).coerceIn(0f, 1f)
+            drawRect(Color(0xFFF5A524), topLeft = Offset(x - 1.5f, 0f), size = Size(3f, size.height))
+        }
+    }
 }
 
 /**

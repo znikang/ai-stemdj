@@ -14,6 +14,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -185,12 +187,23 @@ fun DjScreen(vm: DjViewModel = viewModel()) {
             if (wide) {
                 Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                     TabBar(tab, { tab = it }, compact = true)
-                    Spacer(Modifier.weight(1f))
-                    Text(
-                        "StemDJ · ${(context.applicationContext as StemDJApp).versionLabel}",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                    Spacer(Modifier.width(16.dp))
+                    if (tab == 0) {
+                        // Lyrics of the deck the audience hears (saves a row in each deck).
+                        val onAir = onAirDeck(state)
+                        if (onAir != null) {
+                            Text(if (onAir == 0) "A" else "B", fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
+                                color = DECK_ACCENT[onAir], modifier = Modifier.padding(end = 8.dp))
+                            Box(Modifier.weight(1f)) { LyricsBar(onAir, state.decks[onAir], vm) }
+                        } else Spacer(Modifier.weight(1f))
+                    } else {
+                        Spacer(Modifier.weight(1f))
+                        Text(
+                            "StemDJ · ${(context.applicationContext as StemDJApp).versionLabel}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
             }
             androidx.compose.foundation.layout.Box(Modifier.weight(1f).fillMaxWidth()) {
@@ -202,6 +215,20 @@ fun DjScreen(vm: DjViewModel = viewModel()) {
                 }
             }
         }
+    }
+}
+
+/**
+ * The deck you hear: the playing one, or, when both play, the one the
+ * crossfader leans to. Falls back to any loaded deck.
+ */
+internal fun onAirDeck(state: DjUiState): Int? {
+    val ready = state.decks.indices.filter { state.decks[it].status == DeckStatus.Ready }
+    val playing = ready.filter { state.decks[it].playing }
+    return when {
+        playing.size == 1 -> playing[0]
+        playing.size == 2 -> if (state.crossfader <= 0.5f) 0 else 1
+        else -> ready.firstOrNull()
     }
 }
 
@@ -604,35 +631,14 @@ private fun DeckControls(i: Int, d: DeckUi, vm: DjViewModel) {
         Text("${fmt(d.position)} / ${fmt(d.duration)}", Modifier.weight(1f))
         LinearProgressIndicator(progress = { d.peak.coerceIn(0f, 1f) }, modifier = Modifier.width(60.dp).height(6.dp))
     }
-    Slider(
-        value = if (d.duration > 0) (d.position / d.duration).coerceIn(0f, 1f) else 0f,
-        onValueChange = { vm.seek(i, it) },
-    )
+    SeekBar(d, DECK_ACCENT[i], onSeek = { vm.seek(i, it) }, modifier = Modifier.fillMaxWidth().height(32.dp))
     LyricsBar(i, d, vm)
 
-    // Stem pads: tap to mute/unmute. Lit = audible. 6 stems: two rows of 3.
+    // Stem pads: tap = mute / unmute, long-press = solo. Lit = audible.
+    Text("點一下靜音，長按獨奏", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     for (row in padRows(d.stems)) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            for (s in row) {
-                val on = !d.muted[s]
-                val mod = Modifier.weight(1f).height(56.dp)
-                if (on) {
-                    Button(
-                        onClick = { vm.toggleMute(i, s) }, modifier = mod,
-                        colors = ButtonDefaults.buttonColors(containerColor = STEM_COLORS[s]),
-                    ) { Text(STEM_LABELS[s], maxLines = 1) }
-                } else {
-                    OutlinedButton(onClick = { vm.toggleMute(i, s) }, modifier = mod) { Text(STEM_LABELS[s], maxLines = 1) }
-                }
-            }
-        }
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            for (s in row) {
-                FilterChip(
-                    selected = d.solo[s], onClick = { vm.toggleSolo(i, s) },
-                    label = { Text("Solo") }, modifier = Modifier.weight(1f),
-                )
-            }
+        Row(Modifier.fillMaxWidth().height(56.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            for (s in row) StemPad(i, s, d, vm, Modifier.weight(1f).fillMaxHeight())
         }
     }
 
