@@ -81,7 +81,7 @@ class MainActivity : ComponentActivity() {
             } else report
         }
         setContent {
-            MaterialTheme(colorScheme = darkColorScheme()) {
+            MaterialTheme(colorScheme = StemDjColors) {
                 DjScreen(vm)
                 var report by remember { mutableStateOf(crashReport) }
                 report?.let { text -> CrashDialog(text) { report = null } }
@@ -217,6 +217,27 @@ fun DjScreen(vm: DjViewModel = viewModel()) {
         }
     }
 }
+
+/**
+ * Graphite dark theme. The Material default is lavender, which clashed with the
+ * deck colours (blue / green) and the six stem colours: here the chrome stays
+ * neutral (white / grey) and colour only means a deck or a stem.
+ */
+internal val StemDjColors = darkColorScheme(
+    primary = Color(0xFFE9EBEE), onPrimary = Color(0xFF0F1115),
+    primaryContainer = Color(0xFF2B3038), onPrimaryContainer = Color(0xFFE9EBEE),
+    secondary = Color(0xFFB9BEC6), onSecondary = Color(0xFF0F1115),
+    secondaryContainer = Color(0xFF2B3038), onSecondaryContainer = Color(0xFFE9EBEE),
+    tertiary = Color(0xFFF5A524), onTertiary = Color(0xFF0F1115),
+    background = Color(0xFF0B0D10), onBackground = Color(0xFFE9EBEE),
+    surface = Color(0xFF0B0D10), onSurface = Color(0xFFE9EBEE),
+    surfaceVariant = Color(0xFF1E2228), onSurfaceVariant = Color(0xFF9AA1AB),
+    surfaceContainerLowest = Color(0xFF08090B), surfaceContainerLow = Color(0xFF121418),
+    surfaceContainer = Color(0xFF15181C), surfaceContainerHigh = Color(0xFF181B20),
+    surfaceContainerHighest = Color(0xFF1A1D22),
+    surfaceTint = Color(0xFF0B0D10),
+    outline = Color(0xFF3A404A), outlineVariant = Color(0xFF2A2F37),
+)
 
 /**
  * The deck you hear: the playing one, or, when both play, the one the
