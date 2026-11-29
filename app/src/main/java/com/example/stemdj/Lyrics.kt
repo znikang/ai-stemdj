@@ -68,6 +68,38 @@ data class SongLyrics(
         return ans
     }
 
+    /**
+     * Line [index] split into characters, each with how far it has been sung at
+     * [nowMs] (0..1) — a karaoke sweep. Uses the word timing when the line has it;
+     * otherwise the line is swept evenly from its start towards the next line.
+     */
+    fun sungPieces(index: Int, nowMs: Long): List<Pair<String, Float>> {
+        if (index !in synced.indices) return emptyList()
+        fun chars(s: String) = s.codePoints().toArray().map { String(Character.toChars(it)) }
+        fun frac(t0: Long, len: Long) = ((nowMs - t0).toFloat() / len.coerceAtLeast(1)).coerceIn(0f, 1f)
+        val out = mutableListOf<Pair<String, Float>>()
+        val ws = wordsOf(index)
+        if (ws.isNotEmpty()) {
+            for ((k, w) in ws.withIndex()) {
+                val cs = chars(w.text)
+                val step = w.durMs.coerceAtLeast(1) / cs.size.coerceAtLeast(1)
+                cs.forEachIndexed { j, c -> out += c to frac(w.timeMs + j * step, step) }
+                val latin = (w.text.firstOrNull()?.code ?: 0) < 0x2E80
+                if (latin && k < ws.size - 1) out += " " to (out.lastOrNull()?.second ?: 0f)
+            }
+            return out
+        }
+        val cs = chars(synced[index].text)
+        if (cs.isEmpty()) return out
+        val start = timeOf(index)
+        val next = if (index + 1 < synced.size) timeOf(index + 1) else start + cs.size * 400L
+        // Leave a short gap before the next line; don't crawl through long instrumental gaps.
+        val dur = minOf(next - start - 150, cs.size * 450L + 800).coerceAtLeast(300)
+        val step = dur / cs.size
+        cs.forEachIndexed { j, c -> out += c to frac(start + j * step, step) }
+        return out
+    }
+
     /** Marks line [index] as starting at [positionMs]; drops marks that would now be out of order. */
     fun withAnchor(index: Int, positionMs: Long): SongLyrics {
         val at = positionMs - offsetMs

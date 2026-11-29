@@ -542,9 +542,9 @@ internal fun LyricsBar(i: Int, d: DeckUi, vm: DjViewModel) {
                     val idx = l.lineAt(now)
                     val cur = l.synced.getOrNull(idx)?.text?.ifBlank { "♪" } ?: "♪"
                     val next = l.synced.getOrNull(idx + 1)?.text.orEmpty()
-                    val words = if (idx >= 0) l.wordsOf(idx) else emptyList()
-                    if (words.isNotEmpty()) {
-                        Text(karaoke(words, now, MaterialTheme.colorScheme.primary), style = MaterialTheme.typography.titleMedium, maxLines = 2)
+                    if (idx >= 0 && cur != "♪") {
+                        Text(karaoke(l.sungPieces(idx, now), MaterialTheme.colorScheme.onSurfaceVariant,
+                            MaterialTheme.colorScheme.primary), style = MaterialTheme.typography.titleMedium, maxLines = 2)
                     } else {
                         Text(cur, style = MaterialTheme.typography.titleMedium, maxLines = 2)
                     }
@@ -562,17 +562,13 @@ internal fun LyricsBar(i: Int, d: DeckUi, vm: DjViewModel) {
     if (open) LyricsDialog(i, d, vm) { open = false }
 }
 
-/** The current line with the part already sung coloured, word by word. */
-internal fun karaoke(words: List<LyricWord>, nowMs: Long, sung: androidx.compose.ui.graphics.Color) =
+/** The current line with the sung part filling in, character by character (blended mid-character). */
+internal fun karaoke(pieces: List<Pair<String, Float>>, rest: androidx.compose.ui.graphics.Color, sung: androidx.compose.ui.graphics.Color) =
     androidx.compose.ui.text.buildAnnotatedString {
-        for (w in words) {
-            val latin = (w.text.firstOrNull()?.code ?: 0) < 0x2E80
-            val txt = if (latin) w.text + " " else w.text
-            if (nowMs >= w.timeMs + w.durMs / 2) {
-                pushStyle(androidx.compose.ui.text.SpanStyle(color = sung))
-                append(txt)
-                pop()
-            } else append(txt)
+        for ((c, p) in pieces) {
+            pushStyle(androidx.compose.ui.text.SpanStyle(color = androidx.compose.ui.graphics.lerp(rest, sung, p)))
+            append(c)
+            pop()
         }
     }
 
@@ -667,8 +663,13 @@ private fun LyricsDialog(i: Int, d: DeckUi, vm: DjViewModel, onDismiss: () -> Un
                         androidx.compose.foundation.lazy.LazyColumn(Modifier.heightIn(max = 360.dp), state = listState) {
                             items(l.synced.size) { k ->
                                 val line = l.synced[k]
+                                val mark = if (k in anchored) "◆ " else ""
+                                val now = (d.position * 1000).toLong()
                                 Text(
-                                    (if (k in anchored) "◆ " else "") + line.text.ifBlank { "♪" },
+                                    if (k == cur && line.text.isNotBlank())
+                                        androidx.compose.ui.text.AnnotatedString(mark) + karaoke(l.sungPieces(k, now),
+                                            MaterialTheme.colorScheme.onSurface, MaterialTheme.colorScheme.primary)
+                                    else androidx.compose.ui.text.AnnotatedString(mark + line.text.ifBlank { "♪" }),
                                     modifier = Modifier.fillMaxWidth()
                                         .combinedClickable(
                                             onClick = { if (d.duration > 0) vm.seek(i, (l.timeOf(k) / 1000f / d.duration).coerceIn(0f, 1f)) },
@@ -676,7 +677,7 @@ private fun LyricsDialog(i: Int, d: DeckUi, vm: DjViewModel, onDismiss: () -> Un
                                         )
                                         .padding(vertical = 4.dp),
                                     style = if (k == cur) MaterialTheme.typography.titleMedium else MaterialTheme.typography.bodyMedium,
-                                    color = if (k == cur) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                    color = MaterialTheme.colorScheme.onSurface,
                                 )
                             }
                         }
