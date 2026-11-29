@@ -52,6 +52,7 @@ Deck::~Deck() {
 void Deck::prepare(double outputSampleRate) {
     outputRate_ = outputSampleRate > 0 ? outputSampleRate : 48000.0;
     smoothCoef_ = smoothingCoef(outputRate_);
+    scratchCoef_ = static_cast<float>(1.0 - std::exp(-1.0 / (0.008 * outputRate_)));
     // Control thread, stream stopped: configure and pre-allocate everything so
     // the audio thread never allocates (outputSeek grows two scratch buffers
     // the first time it runs).
@@ -138,8 +139,9 @@ void Deck::render(float* outL, float* outR, int frames) {
     const TrackData& tr = *current_;
     const int64_t last = tr.length - 1;
 
-    // 2. Keylock switched: continue from what is audible now, re-prime.
-    const bool wantStretch = keylock_.load(std::memory_order_relaxed);
+    // 2. Keylock switched (scratching bypasses it): continue from what is audible now, re-prime.
+    const bool scratching = scratching_.load(std::memory_order_relaxed);
+    const bool wantStretch = keylock_.load(std::memory_order_relaxed) && !scratching;
     if (wantStretch != stretchOn_) {
         readPos_ = heardPos();
         stretchOn_ = wantStretch;
@@ -154,6 +156,24 @@ void Deck::render(float* outL, float* outR, int frames) {
     }
 
     const bool playing = playing_.load(std::memory_order_relaxed);
+    if (scratching) {
+        if (!wasScratching_) {  // hand lands on the platter: start from the current speed
+            curScratchVel_ = playing ? effectiveRate() * curPlay_ : 0.0;
+            wasScratching_ = true;
+        }
+        float targets[kMaxStems];
+        computeTargets(targets);
+        float blockPeak = 0.0f;
+        renderScratch(outL, outR, frames, targets, blockPeak);
+        positionSec_.store(readPos_ / tr.sampleRate, std::memory_order_relaxed);
+        const float decayed = peak_.load(std::memory_order_relaxed) * 0.9f;
+        peak_.store(std::max(decayed, blockPeak), std::memory_order_relaxed);
+        return;
+    }
+    if (wasScratching_) {  // released: carry on at once, like a record let go
+        wasScratching_ = false;
+        curPlay_ = playing ? 1.0f : 0.0f;
+    }
     if (!playing && curPlay_ < 1e-4f) {
         if (stretchPrimed_) {  // paused: resume from the audible position
             readPos_ = heardPos();
@@ -184,7 +204,7 @@ double Deck::heardPos() const {
     if (stretchOn_ && stretchPrimed_) {
         // fed input not yet heard: the stretcher's pre-roll plus the FIFO (at the playback rate)
         const Stretcher& st = *st_;
-        p -= stretchLead_ + (st.fifoCount - st.fifoPos) * rate_.load(std::memory_order_relaxed);
+        p -= stretchLead_ + (st.fifoCount - st.fifoPos) * effectiveRate();
     }
     return std::clamp(p, 0.0, static_cast<double>(current_->length - 1));
 }
@@ -194,7 +214,7 @@ void Deck::renderVarispeed(float* outL, float* outR, int frames, const float* ta
     const TrackData& tr = *current_;
     const int64_t last = tr.length - 1;
     const float playTarget = playing ? 1.0f : 0.0f;
-    const double step = rate_.load(std::memory_order_relaxed) * tr.sampleRate / outputRate_;
+    const double step = effectiveRate() * tr.sampleRate / outputRate_;
     const int n = tr.numStems;
     const float k = smoothCoef_;
 
@@ -232,6 +252,39 @@ void Deck::renderVarispeed(float* outL, float* outR, int frames, const float* ta
     }
 }
 
+void Deck::renderScratch(float* outL, float* outR, int frames, const float* targets, float& blockPeak) {
+    const TrackData& tr = *current_;
+    const double last = static_cast<double>(tr.length - 2);  // keep idx + 1 in range
+    const double toOut = tr.sampleRate / outputRate_;
+    const double target = scratchVel_.load(std::memory_order_relaxed);
+    const int n = tr.numStems;
+    const float k = smoothCoef_;
+    for (int i = 0; i < frames; ++i) {
+        curScratchVel_ += (target - curScratchVel_) * scratchCoef_;
+        if (readPos_ < 0.0) readPos_ = 0.0;
+        if (readPos_ > last) readPos_ = last;
+        const int64_t idx = static_cast<int64_t>(readPos_);
+        const float frac = static_cast<float>(readPos_ - static_cast<double>(idx));
+        // Fade out near standstill: a record held still is silent, not a DC level.
+        const float g = static_cast<float>(std::min(1.0, std::fabs(curScratchVel_) / 0.15));
+        float l = 0.0f, r = 0.0f;
+        for (int s = 0; s < n; ++s) {
+            curStemGain_[s] += (targets[s] - curStemGain_[s]) * k;
+            const int16_t* p = tr.pcm[s].data() + 2 * idx;
+            l += curStemGain_[s] * (static_cast<float>(p[0]) + frac * static_cast<float>(p[2] - p[0]));
+            r += curStemGain_[s] * (static_cast<float>(p[1]) + frac * static_cast<float>(p[3] - p[1]));
+        }
+        l *= g * kInt16ToFloat;
+        r *= g * kInt16ToFloat;
+        outL[i] += l;
+        outR[i] += r;
+        blockPeak = std::max(blockPeak, std::max(std::fabs(l), std::fabs(r)));
+        readPos_ += curScratchVel_ * toOut;
+    }
+    if (readPos_ < 0.0) readPos_ = 0.0;
+    if (readPos_ > last) readPos_ = last;
+}
+
 void Deck::mixInput(float* inL, float* inR, int count, const float* targets) {
     const TrackData& tr = *current_;
     const int n = tr.numStems;
@@ -258,7 +311,7 @@ void Deck::renderKeylock(float* outL, float* outR, int frames, const float* targ
     const TrackData& tr = *current_;
     Stretcher& st = *st_;
     const double last = static_cast<double>(tr.length - 1);
-    const double rate = rate_.load(std::memory_order_relaxed);
+    const double rate = effectiveRate();
     if (st.trackRate != tr.sampleRate) {  // only a non-44.1 kHz track needs transposing
         st.trackRate = tr.sampleRate;
         st.s.setTransposeFactor(static_cast<float>(tr.sampleRate / Stretcher::kRate));

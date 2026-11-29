@@ -402,6 +402,9 @@ FN(void, setPlaying)(JNIEnv*, jobject, jlong h, jint d, jboolean v) { DECK(h, d)
 FN(void, seek)(JNIEnv*, jobject, jlong h, jint d, jdouble s) { DECK(h, d).seekSeconds(s); }
 FN(void, setRate)(JNIEnv*, jobject, jlong h, jint d, jfloat r) { DECK(h, d).setRate(r); }
 FN(void, setKeylock)(JNIEnv*, jobject, jlong h, jint d, jboolean on) { DECK(h, d).setKeylock(on); }
+FN(void, setScratch)(JNIEnv*, jobject, jlong h, jint d, jboolean on) { DECK(h, d).setScratch(on); }
+FN(void, setScratchVelocity)(JNIEnv*, jobject, jlong h, jint d, jfloat v) { DECK(h, d).setScratchVelocity(v); }
+FN(void, setBend)(JNIEnv*, jobject, jlong h, jint d, jfloat b) { DECK(h, d).setBend(b); }
 FN(void, setDeckGain)(JNIEnv*, jobject, jlong h, jint d, jfloat g) { DECK(h, d).setGain(g); }
 FN(void, setStemGain)(JNIEnv*, jobject, jlong h, jint d, jint s, jfloat g) { DECK(h, d).setStemGain(s, g); }
 FN(void, setStemMute)(JNIEnv*, jobject, jlong h, jint d, jint s, jboolean m) { DECK(h, d).setStemMute(s, m); }

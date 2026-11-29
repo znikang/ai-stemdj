@@ -40,6 +40,7 @@ data class DeckUi(
     val volume: Float = 1f,
     val tempo: Float = 1f,
     val keylock: Boolean = true,
+    val cue: Float = 0f,              // CUE point, seconds
     val tags: SongTags? = null,       // title/artist used for the lyrics search
     val lyrics: SongLyrics? = null,
     val lyricsStatus: String = "",    // "搜尋歌詞中…", "找不到歌詞", errors; "" when lyrics are shown
@@ -490,6 +491,31 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
     fun seek(deck: Int, fraction: Float) {
         val d = _state.value.decks[deck]
         NativeBridge.seek(h, deck, (fraction * d.duration).toDouble())
+    }
+
+    // ------------------------------------------------------------ jog wheel
+
+    /** Hand lands on the platter: the record stops under it until it moves. */
+    fun scratchStart(deck: Int) {
+        NativeBridge.setScratchVelocity(h, deck, 0f)
+        NativeBridge.setScratch(h, deck, true)
+    }
+
+    fun scratchVelocity(deck: Int, v: Float) = NativeBridge.setScratchVelocity(h, deck, v)
+
+    fun scratchEnd(deck: Int) = NativeBridge.setScratch(h, deck, false)
+
+    fun bend(deck: Int, b: Float) = NativeBridge.setBend(h, deck, b)
+
+    /** CDJ-style CUE: paused -> set the cue here; playing -> jump back to the cue and pause. */
+    fun cue(deck: Int) {
+        val d = _state.value.decks[deck]
+        if (d.playing) {
+            NativeBridge.setPlaying(h, deck, false)
+            NativeBridge.seek(h, deck, d.cue.toDouble())
+        } else {
+            updateDeck(deck) { it.copy(cue = it.position) }
+        }
     }
 
     fun toggleMute(deck: Int, stem: Int) {

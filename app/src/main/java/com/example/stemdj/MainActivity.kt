@@ -124,13 +124,13 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private val STEM_LABELS = listOf("鼓", "貝斯", "其他", "人聲", "吉他", "鋼琴")
-private val STEM_COLORS = listOf(
+internal val STEM_LABELS = listOf("鼓", "貝斯", "其他", "人聲", "吉他", "鋼琴")
+internal val STEM_COLORS = listOf(
     Color(0xFFE5484D), Color(0xFF3E63DD), Color(0xFF30A46C), Color(0xFFF5A524), Color(0xFF8E4EC6), Color(0xFF12A594),
 )
 
 /** Pads per row: 4 stems in one row, 6 stems in two rows of 3. */
-private fun padRows(n: Int) = (0 until n).chunked(if (n > 4) 3 else 4)
+internal fun padRows(n: Int) = (0 until n).chunked(if (n > 4) 3 else 4)
 
 @Composable
 private fun CrashDialog(text: String, onDismiss: () -> Unit) {
@@ -171,6 +171,19 @@ fun DjScreen(vm: DjViewModel = viewModel()) {
         vm.messages.collect { android.widget.Toast.makeText(context, it, android.widget.Toast.LENGTH_LONG).show() }
     }
 
+    // Unfolded (or any wide screen) in landscape: the two-handed DJ layout.
+    val conf = androidx.compose.ui.platform.LocalConfiguration.current
+    if (conf.screenWidthDp > conf.screenHeightDp && conf.screenWidthDp >= 600) {
+        Scaffold { padding ->
+            androidx.compose.foundation.layout.Box(Modifier.padding(padding)) {
+                DjLandscape(state, vm, (context.applicationContext as StemDJApp).versionLabel) { deck ->
+                    pickers[deck].launch(arrayOf("audio/*"))
+                }
+            }
+        }
+        return
+    }
+
     Scaffold { padding ->
         Column(
             Modifier.fillMaxSize().padding(padding).padding(12.dp).verticalScroll(rememberScrollState()),
@@ -201,7 +214,7 @@ fun DjScreen(vm: DjViewModel = viewModel()) {
 }
 
 @Composable
-private fun EngineSelector(state: DjUiState, vm: DjViewModel) {
+internal fun EngineSelector(state: DjUiState, vm: DjViewModel) {
     val current = state.engine
     val onSelect: (Engine) -> Unit = vm::setEngine
     Card(Modifier.fillMaxWidth()) {
@@ -398,7 +411,7 @@ private fun ExportDialog(index: Int, d: DeckUi, vm: DjViewModel, onDismiss: () -
 
 /** Current + next lyric line, following the deck's position (track time, so tempo and keylock don't matter). */
 @Composable
-private fun LyricsBar(i: Int, d: DeckUi, vm: DjViewModel) {
+internal fun LyricsBar(i: Int, d: DeckUi, vm: DjViewModel) {
     var open by remember { mutableStateOf(false) }
     val l = d.lyrics
     Row(
@@ -587,7 +600,7 @@ private fun DeckControls(i: Int, d: DeckUi, vm: DjViewModel) {
         valueRange = (1f - range)..(1f + range))
 }
 
-private fun fmt(sec: Float): String {
+internal fun fmt(sec: Float): String {
     val s = sec.toInt().coerceAtLeast(0)
     return "%d:%02d".format(s / 60, s % 60)
 }

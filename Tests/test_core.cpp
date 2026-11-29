@@ -427,6 +427,88 @@ static void testKeylock() {
     CHECK(!d.isPlaying());
 }
 
+static void testScratch() {
+    std::puts("scratch + pitch bend");
+    const double sr = 48000;
+    StemEngine e(sr);
+    e.setCrossfader(0.0f);
+    e.setMasterGain(1.0f);
+    std::vector<float> L, R;
+    Deck& d = e.deck(0);
+    d.loadTrack(makeSineTrack(44100, 8.0));
+    renderSeconds(e, sr, 0.02, L, R);
+    d.setStemSolo(kOther, true);  // 440 Hz only
+    d.setKeylock(true);
+    d.seekSeconds(4.0);
+    d.setPlaying(true);
+    renderSeconds(e, sr, 0.5, L, R);
+
+    // Hand on the platter, held still: position stops, (almost) silence.
+    d.setScratchVelocity(0.0f);
+    d.setScratch(true);
+    renderSeconds(e, sr, 0.1, L, R);  // speed ramps down (~8 ms)
+    const double held = d.positionSeconds();
+    renderSeconds(e, sr, 0.3, L, R);
+    CHECK(std::fabs(d.positionSeconds() - held) < 1e-3);
+    CHECK(rms(L, L.size() / 2) < 1e-3);
+
+    // Pull back at normal speed: position goes backwards, pitch is the original 440 Hz.
+    d.setScratchVelocity(-1.0f);
+    renderSeconds(e, sr, 0.5, L, R);
+    std::printf("  backwards 0.5 s: %.3f -> %.3f\n", held, d.positionSeconds());
+    CHECK(std::fabs(d.positionSeconds() - (held - 0.5)) < 0.02);
+    CHECK(toneAmp(L, 440, sr, static_cast<size_t>(sr * 0.05)) > 0.2);
+
+    // Push forward at double speed: one octave up, twice the distance.
+    const double p0 = d.positionSeconds();
+    d.setScratchVelocity(2.0f);
+    renderSeconds(e, sr, 0.5, L, R);
+    CHECK(std::fabs(d.positionSeconds() - (p0 + 1.0)) < 0.03);
+    CHECK(toneAmp(L, 880, sr, static_cast<size_t>(sr * 0.05)) > 0.2);
+    for (float v : L) CHECK(std::isfinite(v));
+
+    // Let go: keeps playing at 1x with keylock (440 Hz, time 1x).
+    d.setScratch(false);
+    const double p1 = d.positionSeconds();
+    renderSeconds(e, sr, 1.0, L, R);
+    CHECK(std::fabs(d.positionSeconds() - (p1 + 1.0)) < 0.03);
+    CHECK(toneAmp(L, 440, sr, static_cast<size_t>(sr * 0.3)) > 0.2);
+
+    // Scratching a paused deck makes sound; letting go stays paused and silent.
+    d.setPlaying(false);
+    renderSeconds(e, sr, 0.1, L, R);
+    d.setScratchVelocity(1.0f);
+    d.setScratch(true);
+    const double p2 = d.positionSeconds();
+    renderSeconds(e, sr, 0.5, L, R);
+    CHECK(d.positionSeconds() > p2 + 0.4);
+    CHECK(rms(L, L.size() / 2) > 0.1);
+    d.setScratch(false);
+    renderSeconds(e, sr, 0.3, L, R);
+    CHECK(rms(L) < 1e-6);
+    CHECK(!d.isPlaying());
+
+    // Can't go before the start.
+    d.seekSeconds(0.1);
+    renderSeconds(e, sr, 0.02, L, R);
+    d.setScratchVelocity(-3.0f);
+    d.setScratch(true);
+    renderSeconds(e, sr, 0.5, L, R);
+    CHECK(d.positionSeconds() >= 0.0 && d.positionSeconds() < 0.01);
+    d.setScratch(false);
+
+    // Pitch bend: 1.1x for one second moves 1.1 s (keylock on).
+    d.setPlaying(true);
+    d.seekSeconds(2.0);
+    renderSeconds(e, sr, 0.2, L, R);
+    const double p3 = d.positionSeconds();
+    d.setBend(1.1f);
+    renderSeconds(e, sr, 1.0, L, R);
+    std::printf("  bend 1.1x for 1 s: +%.3f\n", d.positionSeconds() - p3);
+    CHECK(std::fabs(d.positionSeconds() - p3 - 1.1) < 0.03);
+    d.setBend(1.0f);
+}
+
 static void testThreadStress() {
     std::puts("thread stress");
     StemEngine e(48000);
@@ -450,6 +532,9 @@ static void testThreadStress() {
         e.deck(d).seekSeconds((rng() % 100) / 1000.0);
         e.deck(d).setRate(0.5f + (rng() % 100) / 100.0f);
         e.deck(d).setKeylock(rng() % 2);
+        e.deck(d).setScratch(rng() % 3 == 0);
+        e.deck(d).setScratchVelocity((static_cast<int>(rng() % 200) - 100) / 25.0f);
+        e.deck(d).setBend(0.9f + (rng() % 20) / 100.0f);
         e.setCrossfader((rng() % 100) / 100.0f);
         (void)e.deck(d).positionSeconds();
         (void)e.deck(d).peak();
@@ -466,6 +551,7 @@ int main() {
     testEngineBasics();
     testNoClicks();
     testKeylock();
+    testScratch();
     testChunkedSeparation();
     testResampler();
     testWavAndPipeline();

@@ -84,6 +84,13 @@ public:
     // Keylock: tempo changes keep the pitch (time-stretch) instead of varispeed.
     void setKeylock(bool on) { keylock_.store(on); }
     bool keylock() const { return keylock_.load(); }
+    // Scratch (jog wheel touched): while active the deck follows `velocity` in
+    // track seconds per second (1 = normal, negative = backwards, 0 = held
+    // still), whether or not it is playing. Keylock is bypassed meanwhile.
+    void setScratch(bool active) { scratching_.store(active); }
+    void setScratchVelocity(float v) { scratchVel_.store(v < -8.f ? -8.f : (v > 8.f ? 8.f : v)); }
+    // Pitch bend (jog edge): temporary tempo multiplier on top of the rate.
+    void setBend(float b) { bend_.store(b < 0.5f ? 0.5f : (b > 1.5f ? 1.5f : b)); }
     void setStemGain(int stem, float g);
     void setStemMute(int stem, bool m);
     void setStemSolo(int stem, bool s);
@@ -106,6 +113,8 @@ private:
                          float& blockPeak);
     void renderKeylock(float* outL, float* outR, int frames, const float* targets, bool playing,
                        float& blockPeak);
+    void renderScratch(float* outL, float* outR, int frames, const float* targets, float& blockPeak);
+    float effectiveRate() const { return rate_.load(std::memory_order_relaxed) * bend_.load(std::memory_order_relaxed); }
     // Mixes `count` track frames from readPos_ (1x speed) into inL/inR, zero past the end.
     void mixInput(float* inL, float* inR, int count, const float* targets);
     double heardPos() const;  // track frame that is audible now (keylock adds latency)
@@ -119,6 +128,9 @@ private:
     std::atomic<float> rate_{1.0f};
     std::atomic<float> gain_{1.0f};
     std::atomic<bool> keylock_{false};
+    std::atomic<bool> scratching_{false};
+    std::atomic<float> scratchVel_{0.0f};
+    std::atomic<float> bend_{1.0f};
     std::array<std::atomic<float>, kMaxStems> stemGain_;
     std::array<std::atomic<bool>, kMaxStems> stemMute_;
     std::array<std::atomic<bool>, kMaxStems> stemSolo_;
@@ -137,6 +149,9 @@ private:
     bool stretchOn_ = false;      // keylock path active
     bool stretchPrimed_ = false;  // outputSeek done since the last jump
     double stretchAcc_ = 0.0;     // fractional input frames
+    bool wasScratching_ = false;
+    double curScratchVel_ = 0.0;  // smoothed
+    float scratchCoef_ = 0.01f;   // ~8 ms smoothing of the hand's speed
     double stretchLead_ = 0;      // input frames fed ahead of what is heard (stretcher pre-roll)
 };
 

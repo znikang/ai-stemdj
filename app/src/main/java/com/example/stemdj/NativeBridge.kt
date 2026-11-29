@@ -44,6 +44,11 @@ object NativeBridge {
     external fun setRate(handle: Long, deck: Int, rate: Float)
     /** Keylock: tempo changes keep the pitch (time-stretch). */
     external fun setKeylock(handle: Long, deck: Int, on: Boolean)
+    /** Jog wheel: while scratching the deck follows [setScratchVelocity] (track s per s, negative = backwards). */
+    external fun setScratch(handle: Long, deck: Int, on: Boolean)
+    external fun setScratchVelocity(handle: Long, deck: Int, velocity: Float)
+    /** Temporary tempo multiplier (jog edge nudge), 1 = none. */
+    external fun setBend(handle: Long, deck: Int, bend: Float)
     external fun setDeckGain(handle: Long, deck: Int, gain: Float)
     external fun setStemGain(handle: Long, deck: Int, stem: Int, gain: Float)
     external fun setStemMute(handle: Long, deck: Int, stem: Int, muted: Boolean)
