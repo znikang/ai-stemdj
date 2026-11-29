@@ -27,7 +27,10 @@ object CrashReporter {
             runCatching {
                 // Write + fsync: the process is about to die.
                 File(ctx.filesDir, CRASH_FILE).outputStream().use { out ->
-                    out.write("Java crash (thread ${t.name}):\n${e.stackTraceToString()}".toByteArray())
+                    // The version that crashed (the report is shown by the next run, which
+                    // may be a newer install).
+                    val v = (ctx.applicationContext as? StemDJApp)?.versionLabel ?: "?"
+                    out.write("當掉的版本：$v\nJava crash (thread ${t.name}):\n${e.stackTraceToString()}".toByteArray())
                     out.fd.sync()
                 }
             }
@@ -92,7 +95,7 @@ object CrashReporter {
             val tail = ortLog.readLines().takeLast(25)
             sb.append("\nONNX/NPU 載入紀錄（最後 ${tail.size} 行）：\n").append(tail.joinToString("\n")).append("\n")
         }
-        sb.append("\n版本：${(ctx.applicationContext as? StemDJApp)?.versionLabel ?: "?"}\n")
+        sb.append("\n現在的版本：${(ctx.applicationContext as? StemDJApp)?.versionLabel ?: "?"}\n")
         sb.append("裝置：${Build.MANUFACTURER} ${Build.MODEL}\n")
         sb.append("Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})，${Build.SUPPORTED_ABIS.firstOrNull()}\n")
         val am = ctx.getSystemService(ActivityManager::class.java)
