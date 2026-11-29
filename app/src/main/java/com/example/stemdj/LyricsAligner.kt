@@ -103,14 +103,62 @@ object LyricsAligner {
                 }
             }
         }
-        // Unmatched units: between matched neighbours (staying next to their own
-        // line across a pause), else from the LRC line time, else spread evenly.
+        // Whisper sometimes stamps a run of words with (nearly) the same time: tokens
+        // squeezed at the end of a segment. Matches there carry no real timing, and
+        // keeping them piles whole lines onto one instant. Drop them; they get filled.
+        var k0 = 0
+        while (k0 < n) {
+            val t0 = times[k0]
+            if (t0 == null) { k0++; continue }
+            var e = k0
+            var last: Double = t0
+            while (e + 1 < n) {
+                val b = times[e + 1] ?: break
+                if (b - last >= 0.04) break
+                last = b
+                e++
+            }
+            if (e - k0 + 1 >= 3) {
+                for (x in k0..e) { times[x] = null; durs[x] = null }
+                matched -= e - k0 + 1
+            }
+            k0 = e + 1
+        }
+        // With LRC line times: a match far outside its line's slot (a repeated chorus
+        // matched to the wrong repeat) is dropped too. The slot is shifted by the
+        // song's median offset between the LRC and the vocals.
+        var lrcOffset = 0.0
+        if (lrcTimes != null && lrcTimes.size >= lines.size) {
+            // (only plausible offsets count: a few wrong matches must not move the slots)
+            val offs = (0 until n).mapNotNull { k -> times[k]?.let { it - lrcTimes[lu[k].line] / 1000.0 } }
+                .filter { kotlin.math.abs(it) < 15 }.sorted()
+            if (offs.isNotEmpty()) lrcOffset = offs[offs.size / 2]
+            for (k in 0 until n) {
+                val t = times[k] ?: continue
+                val li = lu[k].line
+                val start = lrcTimes[li] / 1000.0 + lrcOffset
+                val end = (if (li + 1 < lrcTimes.size) lrcTimes[li + 1] / 1000.0 else start + 15) + lrcOffset
+                if (t < start - 3 || t > end + 3) { times[k] = null; durs[k] = null; matched-- }
+            }
+        }
+
+        // Unmatched units: a line with no match at all goes to its LRC time (when
+        // there is one); otherwise between matched neighbours (staying next to their
+        // own line across a pause), else spread evenly.
         val known = times.indices.filter { times[it] != null }
+        val matchedLines = known.map { lu[it].line }.toSet()
         for (k in 0 until n) {
             if (times[k] != null) continue
             val p = known.lastOrNull { it < k }
             val q = known.firstOrNull { it > k }
             times[k] = when {
+                lrcTimes != null && lu[k].line < lrcTimes.size && lu[k].line !in matchedLines -> {
+                    val first = lu.indexOfFirst { it.line == lu[k].line }
+                    var t = lrcTimes[lu[k].line] / 1000.0 + lrcOffset + 0.25 * (k - first)
+                    if (p != null) t = maxOf(t, times[p]!! + 0.05)
+                    if (q != null) t = minOf(t, times[q]!! - 0.05)
+                    maxOf(0.0, t)
+                }
                 p != null && q != null -> {
                     val tp = times[p]!!
                     val tq = times[q]!!
