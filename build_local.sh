@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Builds the debug APK on your own computer (no GitHub Actions needed).
 #   git clone https://github.com/znikang/ai-stemdj && cd ai-stemdj && ./build_local.sh
-# Needs: JDK 17 and the Android SDK + NDK (Android Studio installs both; set
-# ANDROID_HOME if it isn't ~/Library/Android/sdk), and Gradle 8.11 (or open the
-# project in Android Studio and press Run instead of the last step).
+# Downloads the models into app/src/main/assets, then builds with Gradle 8.x if
+# it is installed. Easiest: run this once, then open the folder in Android
+# Studio and press Run (it fetches the right Gradle by itself).
 # Installs to a USB-connected phone with --install.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -18,11 +18,11 @@ for m in htdemucs htdemucs_6s; do
 done
 export ANDROID_HOME=${ANDROID_HOME:-$HOME/Library/Android/sdk}
 [ -f local.properties ] || echo "sdk.dir=$ANDROID_HOME" > local.properties
-if command -v gradle >/dev/null; then
+if command -v gradle >/dev/null && gradle --version 2>/dev/null | grep -q "^Gradle 8\."; then
   gradle assembleDebug
 else
-  echo "找不到 gradle：用 Android Studio 打開這個資料夾按 Run，或 brew install gradle 後再執行一次。"
-  exit 1
+  echo "模型已下載好。用 Android Studio 打開這個資料夾（File → Open），等它同步完，接上手機按 ▶ Run。"
+  exit 0
 fi
 APK=app/build/outputs/apk/debug/app-debug.apk
 echo "完成：$APK"
