@@ -73,6 +73,11 @@ object Settings {
 
     fun setExportMp3(c: Context, v: Boolean) = prefs(c).edit().putBoolean("exportMp3", v).apply()
 
+    /** Start separating as soon as a song is imported (it plays as-is meanwhile). */
+    fun autoSeparate(c: Context): Boolean = prefs(c).getBoolean("autoSeparate", true)
+
+    fun setAutoSeparate(c: Context, v: Boolean) = prefs(c).edit().putBoolean("autoSeparate", v).apply()
+
     /** RoFormer per-part NPU results "<nParts>:<ok parts>". */
     fun roformerParts(c: Context): String? = prefs(c).getString("roformerParts", null)
 

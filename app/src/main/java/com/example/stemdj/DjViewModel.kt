@@ -46,6 +46,10 @@ data class DeckUi(
     val trackBpm: Float = 0f,         // average tempo of the song at 1x
     val bpm: Float = 0f,              // tempo heard now
     val sync: Boolean = false,        // SYNC on: follows the other deck
+    // Playing the original file (one track) until the stems exist.
+    val mixOnly: Boolean = false,
+    val sepRunning: Boolean = false,  // separation of this song in progress (mixOnly)
+    val stemsReady: Boolean = false,  // separated while the original played: tap to switch
     val tags: SongTags? = null,       // title/artist used for the lyrics search
     val lyrics: SongLyrics? = null,
     val lyricsStatus: String = "",    // "搜尋歌詞中…", "找不到歌詞", errors; "" when lyrics are shown
@@ -105,16 +109,19 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
             SeparationStatus.states.collect { states ->
                 for (d in 0..1) {
                     val deck = _state.value.decks[d]
-                    if (deck.status != DeckStatus.Separating) continue
+                    val mixOnly = deck.mixOnly && deck.sepRunning
+                    if (deck.status != DeckStatus.Separating && !mixOnly) continue
                     val key = deck.key ?: continue
                     val engine = deck.engine ?: continue
                     when (val s = states[StemRepository.statusKey(key, engine)]) {
                         is SepState.Running -> updateDeck(d) { it.copy(stage = s.stage, progress = s.progress) }
                         is SepState.Done -> {
                             updateDeck(d) { it.copy(engineInfo = s.engineInfo) }
-                            loadDeck(d, key, engine, s.seconds)
+                            if (mixOnly) stemsArrived(d, key, engine, s.seconds) else loadDeck(d, key, engine, s.seconds)
                         }
-                        is SepState.Failed -> updateDeck(d) { it.copy(status = DeckStatus.Error, error = s.message) }
+                        is SepState.Failed ->
+                            if (mixOnly) updateDeck(d) { it.copy(sepRunning = false, stage = "分軌失敗：${s.message}") }
+                            else updateDeck(d) { it.copy(status = DeckStatus.Error, error = s.message) }
                         null -> {}
                     }
                 }
@@ -379,12 +386,8 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
 
     fun importTrack(deck: Int, uri: Uri, engineArg: Engine? = null) {
         val engine = engineArg ?: if (_state.value.useMac) Engine.MAC else _state.value.engine
-        if (engine.isNpu && Settings.npuConfig(getApplication(), engine) == null) {
-            updateDeck(deck) {
-                DeckUi(status = DeckStatus.Error, error = "請先到「設定」分頁按「測試 NPU」，找到可用的設定後再用 NPU 分軌")
-            }
-            return
-        }
+        // NPU not set up yet: the song still plays, it just isn't separated automatically.
+        val npuMissing = engine.isNpu && Settings.npuConfig(getApplication(), engine) == null
         NativeBridge.setPlaying(h, deck, false)
         updateDeck(deck) { DeckUi(status = DeckStatus.Loading, stage = "讀取檔案", uri = uri, engine = engine) }
         viewModelScope.launch(Dispatchers.IO) {
@@ -397,9 +400,11 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
                 if (repo.isSeparated(key, engine)) {
                     loadDeck(deck, key, engine, null) // cached: instant
                 } else {
-                    updateDeck(deck) { it.copy(status = DeckStatus.Separating, stage = "排隊中", progress = 0f) }
-                    if (engine.isMac) separateOnMac(deck, key, uri, title)
-                    else SeparationService.enqueue(getApplication(), uri, key, title, engine)
+                    // Play the original right away; separate in the background (or on request).
+                    loadMix(deck, key, uri)
+                    if (npuMissing) {
+                        updateDeckIf(deck, key) { it.copy(stage = "NPU 還沒設定：到「設定」按「測試 NPU」，或換 CPU / Mac 再按「分軌」") }
+                    } else if (Settings.autoSeparate(getApplication())) startSeparation(deck)
                 }
             } catch (e: Exception) {
                 updateDeck(deck) { it.copy(status = DeckStatus.Error, error = e.message ?: "無法讀取檔案") }
@@ -408,6 +413,76 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun cancelSeparation() = SeparationService.cancelCurrent(getApplication())
+
+    /** Decodes the original file (cached as mix.wav) and puts it on the deck as one track. */
+    private suspend fun loadMix(deck: Int, key: String, uri: Uri) {
+        val mix = java.io.File(repo.songDir(key), "mix.wav")
+        if (!mix.exists() || mix.length() < 1024) {
+            updateDeckIf(deck, key) { it.copy(status = DeckStatus.Loading, stage = "讀取原曲") }
+            val tmp = java.io.File(mix.path + ".part")
+            AudioDecoder.decodeToWav(getApplication(), uri, tmp) { p ->
+                updateDeckIf(deck, key) { it.copy(stage = "讀取原曲 ${(p * 100).toInt()}%") }
+            }
+            tmp.renameTo(mix)
+        }
+        val err = NativeBridge.loadStems(h, deck, arrayOf(mix.path))
+        if (_state.value.decks[deck].key != key) return
+        if (err != null) {
+            updateDeckIf(deck, key) { it.copy(status = DeckStatus.Error, error = err) }
+            return
+        }
+        for (s in 0 until 6) {
+            NativeBridge.setStemMute(h, deck, s, false)
+            NativeBridge.setStemSolo(h, deck, s, false)
+        }
+        NativeBridge.setRate(h, deck, 1f)
+        NativeBridge.setSync(h, deck, false)
+        updateDeckIf(deck, key) {
+            it.copy(status = DeckStatus.Ready, mixOnly = true, stemsReady = false, sepRunning = false, stage = "",
+                muted = List(6) { false }, solo = List(6) { false }, tempo = 1f, sync = false,
+                beats = emptyList(), trackBpm = 0f, bpm = 0f)
+        }
+        // Beats from the full mix meanwhile (SYNC works before the stems exist).
+        loadBeats(deck, key, deck.let { _state.value.decks[it].engine ?: Engine.ONNX }, mix, "beats_mix.json")
+    }
+
+    /** Separates the song on this deck (it keeps playing the original meanwhile). */
+    fun startSeparation(deck: Int) {
+        val d = _state.value.decks[deck]
+        val key = d.key ?: return
+        val uri = d.uri ?: return
+        // The engine chosen now (the setting may have changed since the import).
+        val engine = if (_state.value.useMac) Engine.MAC else _state.value.engine
+        if (engine.isNpu && Settings.npuConfig(getApplication(), engine) == null) {
+            updateDeck(deck) { it.copy(stage = "NPU 還沒設定：到「設定」按「測試 NPU」，或換 CPU / Mac") }
+            return
+        }
+        if (repo.isSeparated(key, engine)) {  // e.g. separated meanwhile from the library
+            updateDeck(deck) { it.copy(engine = engine) }
+            stemsArrived(deck, key, engine, null)
+            return
+        }
+        updateDeck(deck) { it.copy(engine = engine) }
+        updateDeck(deck) { it.copy(sepRunning = true, stage = "排隊中", progress = 0f) }
+        if (engine.isMac) separateOnMac(deck, key, uri, d.title)
+        else SeparationService.enqueue(getApplication(), uri, key, d.title, engine)
+    }
+
+    /** Stems done while the original was on the deck: switch now if paused, else offer it. */
+    private fun stemsArrived(deck: Int, key: String, engine: Engine, seconds: Float?) {
+        val d = _state.value.decks[deck]
+        if (d.key != key) return
+        if (d.playing) updateDeck(deck) { it.copy(sepRunning = false, stemsReady = true, stage = "", sepSeconds = seconds) }
+        else loadDeck(deck, key, engine, seconds, resumeAt = d.position, resume = false)
+    }
+
+    /** Swap the original for the stems at the same place (tap 「切換到分軌」). */
+    fun switchToStems(deck: Int) {
+        val d = _state.value.decks[deck]
+        val key = d.key ?: return
+        val engine = d.engine ?: return
+        loadDeck(deck, key, engine, d.sepSeconds, resumeAt = d.position, resume = d.playing)
+    }
 
     // -------------------------------------------------------------------- Mac
 
@@ -484,17 +559,26 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 val macId = mac.separate(uri, title, repo.stemDir(key, Engine.MAC)) { stage, p ->
                     setMacJob(MacJob(key, title, stage, p))
-                    updateDeckIf(deck, key) { it.copy(status = DeckStatus.Separating, stage = stage, progress = p) }
+                    updateDeckIf(deck, key) {
+                        if (it.mixOnly) it.copy(stage = stage, progress = p)
+                        else it.copy(status = DeckStatus.Separating, stage = stage, progress = p)
+                    }
                 }
                 pollMacLyrics(key, macId)
                 setMacJob(MacJob(key, title, "完成，已加入曲庫", 1f, done = true))
                 val secs = (System.nanoTime() - t0) / 1e9f
-                if (_state.value.decks[deck].key == key) loadDeck(deck, key, Engine.MAC, secs)
+                val now = _state.value.decks[deck]
+                if (now.key == key) {
+                    if (now.mixOnly) stemsArrived(deck, key, Engine.MAC, secs) else loadDeck(deck, key, Engine.MAC, secs)
+                }
                 refreshLibrary()
             } catch (e: Exception) {
                 val msg = e.message ?: "Mac 連線失敗"
                 setMacJob(MacJob(key, title, "失敗", 0f, error = msg))
-                updateDeckIf(deck, key) { it.copy(status = DeckStatus.Error, error = msg) }
+                updateDeckIf(deck, key) {
+                    if (it.mixOnly) it.copy(sepRunning = false, stage = "分軌失敗：$msg")
+                    else it.copy(status = DeckStatus.Error, error = msg)
+                }
             }
         }
     }
@@ -664,10 +748,10 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Beat grid from the drums stem (cached as beats.json next to the stems). */
-    private fun loadBeats(deck: Int, key: String, engine: Engine) {
+    private fun loadBeats(deck: Int, key: String, engine: Engine, source: java.io.File? = null, cacheName: String = "beats.json") {
         viewModelScope.launch(Dispatchers.IO) {
-            val dir = repo.stemDir(key, engine)
-            val cache = java.io.File(dir, "beats.json")
+            val dir = if (source != null) source.parentFile!! else repo.stemDir(key, engine)
+            val cache = java.io.File(dir, cacheName)
             var downbeat = 0
             var bpm = 0f
             var beats: DoubleArray? = null
@@ -679,7 +763,7 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
                 bpm = o.optDouble("bpm").toFloat()
             }
             if (beats == null) {
-                val drums = repo.stemFiles(key, engine).firstOrNull() ?: return@launch
+                val drums = source ?: repo.stemFiles(key, engine).firstOrNull() ?: return@launch
                 val r = NativeBridge.analyzeBeats(drums.path) ?: return@launch
                 downbeat = r[0].toInt()
                 bpm = r[1].toFloat()
@@ -691,7 +775,7 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
             }
             val b = beats ?: return@launch
             val now = _state.value.decks[deck]
-            if (now.key != key || now.engine != engine) return@launch
+            if (now.key != key || now.engine != engine || now.mixOnly != (source != null)) return@launch
             NativeBridge.setBeatGrid(h, deck, b, downbeat)
             updateDeck(deck) { it.copy(beats = b.toList(), downbeat = downbeat, trackBpm = bpm) }
         }
@@ -708,8 +792,16 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
         updateDeck(deck) { it.copy(sync = on) }
     }
 
-    private fun loadDeck(deck: Int, key: String, engine: Engine, sepSeconds: Float?) {
-        updateDeck(deck) { it.copy(status = DeckStatus.Loading, stage = "載入 stems", sepSeconds = sepSeconds) }
+    /**
+     * Loads the stems. resumeAt: replacing the original on the same deck: carry on
+     * at that place, with the same tempo, playing again if `resume`.
+     */
+    private fun loadDeck(deck: Int, key: String, engine: Engine, sepSeconds: Float?,
+                         resumeAt: Float? = null, resume: Boolean = false) {
+        val keepTempo = if (resumeAt != null) _state.value.decks[deck].tempo else 1f
+        val t0 = android.os.SystemClock.elapsedRealtime()
+        if (resumeAt == null) updateDeck(deck) { it.copy(status = DeckStatus.Loading, stage = "載入 stems", sepSeconds = sepSeconds) }
+        else updateDeck(deck) { it.copy(stage = "切換到分軌…", sepSeconds = sepSeconds) }
         viewModelScope.launch(Dispatchers.IO) {
             val paths = repo.stemFiles(key, engine).map { it.path }.toTypedArray()
             val app = getApplication<StemDJApp>()
@@ -726,11 +818,18 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
                     NativeBridge.setStemMute(h, deck, s, false)
                     NativeBridge.setStemSolo(h, deck, s, false)
                 }
-                NativeBridge.setRate(h, deck, 1f)
+                NativeBridge.setRate(h, deck, keepTempo)
                 NativeBridge.setSync(h, deck, false)
+                if (resumeAt != null) {
+                    // Where the original would be by now (the load took a moment).
+                    val elapsed = if (resume) (android.os.SystemClock.elapsedRealtime() - t0) / 1000f * keepTempo else 0f
+                    NativeBridge.seek(h, deck, (resumeAt + elapsed).toDouble())
+                    if (resume) NativeBridge.setPlaying(h, deck, true)
+                }
                 updateDeck(deck) {
-                    it.copy(status = DeckStatus.Ready, muted = List(6) { false }, solo = List(6) { false }, tempo = 1f,
-                        sync = false, beats = emptyList(), trackBpm = 0f, bpm = 0f)
+                    it.copy(status = DeckStatus.Ready, muted = List(6) { false }, solo = List(6) { false }, tempo = keepTempo,
+                        sync = false, beats = emptyList(), trackBpm = 0f, bpm = 0f,
+                        mixOnly = false, stemsReady = false, sepRunning = false, stage = "")
                 }
                 loadBeats(deck, key, engine)
             } else {

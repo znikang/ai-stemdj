@@ -288,6 +288,17 @@ fun SettingsTab(state: DjUiState, vm: DjViewModel) {
         EngineSelector(state, vm)
         Card(shape = RoundedCornerShape(16.dp)) {
             Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("匯入", style = MaterialTheme.typography.titleSmall)
+                var auto by remember { mutableStateOf(Settings.autoSeparate(context)) }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("匯入後自動分軌")
+                        Text("不管開不開，匯入後原曲都可以馬上放；分好會出現「切換到分軌」。", style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    androidx.compose.material3.Switch(checked = auto, onCheckedChange = { auto = it; Settings.setAutoSeparate(context, it) })
+                }
+                androidx.compose.material3.HorizontalDivider()
                 Text("匯出格式", style = MaterialTheme.typography.titleSmall)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilterChip(selected = mp3, onClick = { mp3 = true; Settings.setExportMp3(context, true) }, label = { Text("MP3 320k") })

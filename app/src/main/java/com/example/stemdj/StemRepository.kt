@@ -50,6 +50,9 @@ class StemRepository(private val context: Context) {
 
     fun deleteSong(key: String) { File(stemsRoot, key).deleteRecursively() }
 
+    /** Folder of a song (stems are in engine subfolders; mix.wav = decoded original). */
+    fun songDir(key: String) = File(stemsRoot, key).apply { mkdirs() }
+
     /** Mac job ids of the songs on this phone that came from the Mac. */
     fun macIds(): Set<String> =
         (stemsRoot.listFiles()?.filter { it.isDirectory } ?: emptyList()).mapNotNull { dir ->

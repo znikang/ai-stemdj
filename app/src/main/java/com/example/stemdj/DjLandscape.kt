@@ -65,6 +65,37 @@ import kotlin.math.PI
 import kotlin.math.atan2
 import kotlin.math.min
 
+/**
+ * In place of the stem pads while the deck plays the original file: how the
+ * separation is going, and 「分軌」 / 「切換到分軌」.
+ */
+@Composable
+internal fun MixOnlyBar(i: Int, d: DeckUi, vm: DjViewModel, modifier: Modifier) {
+    val shape = RoundedCornerShape(12.dp)
+    Row(
+        modifier.clip(shape).border(1.dp, MaterialTheme.colorScheme.outline, shape).padding(horizontal = 12.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text("原曲（還沒分軌）", style = MaterialTheme.typography.labelLarge, maxLines = 1)
+            val sub = when {
+                d.stemsReady -> "分軌好了"
+                d.sepRunning -> "${d.stage} ${(d.progress * 100).toInt()}%"
+                d.stage.isNotEmpty() -> d.stage
+                else -> "可以直接放；要用分軌鍵再按「分軌」"
+            }
+            Text(sub, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+            if (d.sepRunning) androidx.compose.material3.LinearProgressIndicator(progress = { d.progress }, modifier = Modifier.fillMaxWidth().height(3.dp))
+        }
+        when {
+            d.stemsReady -> Button(onClick = { vm.switchToStems(i) }, modifier = Modifier.height(44.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = DECK_ACCENT[i])) { Text("切換到分軌", color = Color(0xFF0F1115)) }
+            !d.sepRunning -> OutlinedButton(onClick = { vm.startSeparation(i) }, modifier = Modifier.height(44.dp)) { Text("分軌") }
+            else -> {}
+        }
+    }
+}
+
 /** Stem pads are narrow (3 + solo per row): the default 24 dp padding clipped 2-character labels. */
 private val PAD_PADDING = androidx.compose.foundation.layout.PaddingValues(horizontal = 2.dp)
 
@@ -194,7 +225,8 @@ private fun androidx.compose.foundation.layout.ColumnScope.ReadyDeck(i: Int, d: 
     )
 
     // Stem pads with icons, all in one row: tap = mute / unmute, long-press = solo.
-    Row(Modifier.fillMaxWidth().height(52.dp), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+    if (d.mixOnly) MixOnlyBar(i, d, vm, Modifier.fillMaxWidth().height(52.dp))
+    else Row(Modifier.fillMaxWidth().height(52.dp), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
         for (s in 0 until d.stems) StemPad(i, s, d, vm, Modifier.weight(1f).fillMaxHeight())
     }
 
