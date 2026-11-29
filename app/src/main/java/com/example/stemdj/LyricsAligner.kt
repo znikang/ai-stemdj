@@ -63,31 +63,50 @@ object LyricsAligner {
         data class LU(val disp: String, val key: String, val line: Int)
         data class HU(val key: String, val t: Double, val d: Double)
         val lu = lines.flatMapIndexed { li, l -> units(l).map { LU(it.first, it.second, li) } }
-        val hu = heard.flatMap { w ->
+        val heardUnits = heard.flatMap { w ->
             val us = units(w.text)
             if (us.isEmpty()) emptyList() else {
                 val step = maxOf(0.01, (w.end - w.start) / us.size)
                 us.mapIndexed { k, u -> HU(u.second, w.start + k * step, step) }
             }
         }
+        // Whisper sometimes stamps a run of words with (nearly) the same time: tokens
+        // squeezed at the end of a segment. They carry no real timing; matching them
+        // piles whole lines onto one instant. Leave them out.
+        val keep = BooleanArray(heardUnits.size) { true }
+        var a = 0
+        while (a < heardUnits.size) {
+            var e = a
+            while (e + 1 < heardUnits.size && heardUnits[e + 1].t - heardUnits[e].t < 0.04) e++
+            if (e - a + 1 >= 3) for (x in a..e) keep[x] = false
+            a = e + 1
+        }
+        val hu = heardUnits.filterIndexed { k, _ -> keep[k] }
         val n = lu.size
         val m = hu.size
-        val times = arrayOfNulls<Double>(n)
-        val durs = arrayOfNulls<Double>(n)
-        var matched = 0
-        if (n > 0 && m > 0) {
+
+        // Edit-distance alignment of lyric units to heard units. `allowed` (lyric
+        // unit, heard time) limits where a unit may match.
+        class Match(val times: Array<Double?>, val durs: Array<Double?>, val count: Int)
+        fun match(allowed: ((Int, Double) -> Boolean)?): Match {
+            val times = arrayOfNulls<Double>(n)
+            val durs = arrayOfNulls<Double>(n)
+            var count = 0
+            if (n == 0 || m == 0) return Match(times, durs, 0)
+            fun same(i: Int, j: Int) = lu[i].key == hu[j].key && (allowed == null || allowed(i, hu[j].t))
             val w = m + 1
             val cost = IntArray((n + 1) * w)
             val dir = ByteArray((n + 1) * w)  // 0 diag, 1 up (skip lyric), 2 left (skip heard)
             for (i in 1..n) { cost[i * w] = i; dir[i * w] = 1 }
             for (j in 1..m) { cost[j] = j; dir[j] = 2 }
             for (i in 1..n) for (j in 1..m) {
-                val same = lu[i - 1].key == hu[j - 1].key
-                val d = cost[(i - 1) * w + j - 1] + if (same) 0 else 1
+                val d = cost[(i - 1) * w + j - 1] + if (same(i - 1, j - 1)) 0 else 1
                 val u = cost[(i - 1) * w + j] + 1
                 val l = cost[i * w + j - 1] + 1
-                if (d <= u && d <= l) { cost[i * w + j] = d; dir[i * w + j] = 0 }
-                else if (u <= l) { cost[i * w + j] = u; dir[i * w + j] = 1 }
+                // Ties go to skipping the lyric unit: a heard unit then matches the
+                // earliest lyric unit it can (not a later repeat of the same word).
+                if (u <= d && u <= l) { cost[i * w + j] = u; dir[i * w + j] = 1 }
+                else if (d <= l) { cost[i * w + j] = d; dir[i * w + j] = 0 }
                 else { cost[i * w + j] = l; dir[i * w + j] = 2 }
             }
             var i = n
@@ -95,52 +114,42 @@ object LyricsAligner {
             while (i > 0 && j > 0) {
                 when (dir[i * w + j].toInt()) {
                     0 -> {
-                        if (lu[i - 1].key == hu[j - 1].key) { times[i - 1] = hu[j - 1].t; durs[i - 1] = hu[j - 1].d; matched++ }
+                        if (same(i - 1, j - 1)) { times[i - 1] = hu[j - 1].t; durs[i - 1] = hu[j - 1].d; count++ }
                         i--; j--
                     }
                     1 -> i--
                     else -> j--
                 }
             }
+            return Match(times, durs, count)
         }
-        // Whisper sometimes stamps a run of words with (nearly) the same time: tokens
-        // squeezed at the end of a segment. Matches there carry no real timing, and
-        // keeping them piles whole lines onto one instant. Drop them; they get filled.
-        var k0 = 0
-        while (k0 < n) {
-            val t0 = times[k0]
-            if (t0 == null) { k0++; continue }
-            var e = k0
-            var last: Double = t0
-            while (e + 1 < n) {
-                val b = times[e + 1] ?: break
-                if (b - last >= 0.04) break
-                last = b
-                e++
-            }
-            if (e - k0 + 1 >= 3) {
-                for (x in k0..e) { times[x] = null; durs[x] = null }
-                matched -= e - k0 + 1
-            }
-            k0 = e + 1
-        }
-        // With LRC line times: a match far outside its line's slot (a repeated chorus
-        // matched to the wrong repeat) is dropped too. The slot is shifted by the
-        // song's median offset between the LRC and the vocals.
+
+        var r = match(null)
+        // With LRC line times, match again with each unit kept near its line's slot:
+        // repeated lyrics (a chorus) can otherwise match the wrong repeat. The slots
+        // move by the song's offset between the LRC and this recording: the most
+        // common one among the lines' first matches (a few wrong lines don't count).
         var lrcOffset = 0.0
         if (lrcTimes != null && lrcTimes.size >= lines.size) {
-            // (only plausible offsets count: a few wrong matches must not move the slots)
-            val offs = (0 until n).mapNotNull { k -> times[k]?.let { it - lrcTimes[lu[k].line] / 1000.0 } }
-                .filter { kotlin.math.abs(it) < 15 }.sorted()
-            if (offs.isNotEmpty()) lrcOffset = offs[offs.size / 2]
-            for (k in 0 until n) {
-                val t = times[k] ?: continue
+            val lineOff = lines.indices.mapNotNull { li ->
+                (0 until n).filter { lu[it].line == li }.mapNotNull { r.times[it] }.minOrNull()?.minus(lrcTimes[li] / 1000.0)
+            }.filter { kotlin.math.abs(it) < 15 }
+            if (lineOff.isNotEmpty()) {
+                val best = lineOff.maxByOrNull { c -> lineOff.count { kotlin.math.abs(it - c) <= 1.0 } }!!
+                val near = lineOff.filter { kotlin.math.abs(it - best) <= 1.0 }.sorted()
+                lrcOffset = near[near.size / 2]
+            }
+            val off = lrcOffset
+            r = match { k, t ->
                 val li = lu[k].line
-                val start = lrcTimes[li] / 1000.0 + lrcOffset
-                val end = (if (li + 1 < lrcTimes.size) lrcTimes[li + 1] / 1000.0 else start + 15) + lrcOffset
-                if (t < start - 3 || t > end + 3) { times[k] = null; durs[k] = null; matched-- }
+                val start = lrcTimes[li] / 1000.0 + off
+                val end = (if (li + 1 < lrcTimes.size) lrcTimes[li + 1] / 1000.0 else lrcTimes[li] / 1000.0 + 20) + off
+                t >= start - 4 && t <= end + 4
             }
         }
+        val times = r.times
+        val durs = r.durs
+        val matched = r.count
 
         // Unmatched units: a line with no match at all goes to its LRC time (when
         // there is one); otherwise between matched neighbours (staying next to their
