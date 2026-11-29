@@ -40,6 +40,10 @@ struct OnnxOptions {
     // ("run=<s>"), and/or skip QNN to time it on the CPU.
     bool benchRun = false;
     bool cpuOnly = false;
+    // Apple: run what Core ML supports on the Neural Engine / GPU (ORT's CoreML
+    // execution provider, compiled models cached in cacheDir); the rest stays
+    // on the CPU. Falls back to the CPU per part if Core ML refuses it.
+    bool useCoreML = false;
 };
 
 class OnnxBackend : public SeparatorBackend {

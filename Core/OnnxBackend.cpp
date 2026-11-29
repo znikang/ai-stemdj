@@ -385,6 +385,35 @@ bool OnnxBackend::load(const std::string& modelPath, const OnnxOptions& o, std::
         if (!im.loaded) im.report += "NPU unavailable -> running on CPU\n";
     }
 
+    if (!im.loaded && o.useCoreML) {
+        std::vector<int> fellBack;
+        try {
+            im.loaded = loadFilesImpl(im.model, im.log, modelPath, [&](int i, const std::string& file) {
+                Ort::SessionOptions so = baseOptions();
+                std::unordered_map<std::string, std::string> coreml = {
+                    {"ModelFormat", "MLProgram"},
+                    {"MLComputeUnits", "ALL"},
+                    {"AllowLowPrecisionAccumulationOnGPU", "1"},
+                };
+                if (!o.cacheDir.empty()) coreml["ModelCacheDirectory"] = o.cacheDir + "/coreml";
+                so.AppendExecutionProvider("CoreML", coreml);
+                im.log.step("part " + std::to_string(i) + " -> Core ML");
+                return std::make_pair(std::move(so), file);
+            }, &err, [&](int, const std::string& file) {
+                return std::make_pair(baseOptions(), file);
+            }, &fellBack);
+            if (im.loaded) {
+                const int total = std::max<int>(1, static_cast<int>(partFiles(modelPath).size()));
+                im.report += "Core ML parts: " + std::to_string(total - static_cast<int>(fellBack.size())) + "/" +
+                             std::to_string(total) + "\n";
+                im.npu = fellBack.size() < static_cast<size_t>(total);
+            }
+        } catch (const std::exception& e) {
+            im.report += std::string("Core ML failed: ") + e.what() + " -> CPU\n";
+            im.loaded = false;
+        }
+    }
+
     if (!im.loaded) {
         try {
             im.loaded = loadFilesImpl(im.model, im.log, modelPath, [&](int, const std::string& file) {
