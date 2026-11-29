@@ -132,7 +132,10 @@ BeatInfo trackBeats(const float* mono, int64_t n, double sr) {
     BeatInfo out;
     if (!mono || sr <= 0 || n < static_cast<int64_t>(sr * 4)) return out;
     const Onsets o = onsetStrength(mono, n, sr);
-    const auto& env = o.all;
+    // Full band + kick band (each normalised): a soft kick between loud snares
+    // would otherwise disappear and the tempo come out halved.
+    std::vector<float> env(o.all.size());
+    for (size_t i = 0; i < env.size(); ++i) env[i] = o.all[i] + o.low[i];
     const int64_t m = static_cast<int64_t>(env.size());
     if (m < 400) return out;
     const double fps = o.fps;

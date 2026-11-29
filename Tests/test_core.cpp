@@ -513,7 +513,7 @@ static void testScratch() {
 // Synthetic drum track: kick on even beats, snare on odd, hats on eighths.
 // Tempo goes linearly from bpm0 to bpm1; jitter (s) mimics a live drummer.
 static std::vector<float> drumTrack(double sr, double secs, double bpm0, double bpm1, double jitter,
-                                    std::vector<double>& truth) {
+                                    std::vector<double>& truth, bool hats = true) {
     std::vector<float> x(static_cast<size_t>(sr * secs), 0.f);
     std::mt19937 rng(7);
     std::normal_distribution<float> nd(0, 1);
@@ -535,8 +535,10 @@ static std::vector<float> drumTrack(double sr, double secs, double bpm0, double 
         truth.push_back(tj);
         const double P = 60.0 / (bpm0 + (bpm1 - bpm0) * t / secs);
         add(tj, k % 2 ? 1 : 0);
-        add(tj, 2);
-        add(tj + P / 2, 2);
+        if (hats) {
+            add(tj, 2);
+            add(tj + P / 2, 2);
+        }
         t += P;
     }
     return x;
@@ -544,10 +546,12 @@ static std::vector<float> drumTrack(double sr, double secs, double bpm0, double 
 
 static void testBeatTracker() {
     std::printf("testBeatTracker\n");
-    struct Case { double sr, b0, b1, jitter, maxErrMs; };
-    for (const Case c : {Case{44100, 128, 128, 0, 8}, Case{48000, 90, 90, 0, 8}, Case{44100, 118, 126, 0.012, 15}}) {
+    struct Case { double sr, b0, b1, jitter, maxErrMs; bool hats; };
+    // no hats: soft kick between loud snares must not halve the tempo
+    for (const Case c : {Case{44100, 128, 128, 0, 8, true}, Case{48000, 90, 90, 0, 8, true},
+                         Case{44100, 118, 126, 0.012, 15, true}, Case{44100, 126, 126, 0, 8, false}}) {
         std::vector<double> truth;
-        const auto x = drumTrack(c.sr, 40, c.b0, c.b1, c.jitter, truth);
+        const auto x = drumTrack(c.sr, 40, c.b0, c.b1, c.jitter, truth, c.hats);
         const BeatInfo r = trackBeats(x.data(), static_cast<int64_t>(x.size()), c.sr);
         CHECK(std::fabs(r.bpm - 0.5 * (c.b0 + c.b1)) < 1.0);
         int miss = 0;
