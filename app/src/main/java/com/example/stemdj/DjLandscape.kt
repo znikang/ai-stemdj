@@ -59,6 +59,9 @@ import kotlin.math.PI
 import kotlin.math.atan2
 import kotlin.math.min
 
+/** Stem pads are narrow (3 + solo per row): the default 24 dp padding clipped 2-character labels. */
+private val PAD_PADDING = androidx.compose.foundation.layout.PaddingValues(horizontal = 2.dp)
+
 /** One platter turn = 1.8 s of audio (33 1/3 rpm), like a real record. */
 private const val SECONDS_PER_TURN = 1.8f
 private val DECK_ACCENT = listOf(Color(0xFF5B8CFF), Color(0xFF4CC38A))
@@ -164,7 +167,9 @@ private fun androidx.compose.foundation.layout.ColumnScope.ReadyDeck(i: Int, d: 
         {
             Column(Modifier.weight(1f).fillMaxHeight(), horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically)) {
-                JogWheel(i, d, vm, scratchMode, Modifier.weight(1f, fill = false).fillMaxWidth())
+                // Square that fits the space left (height first): a full-width square
+                // was taller than the space and drew over the lyrics and the chips.
+                JogWheel(i, d, vm, scratchMode, Modifier.weight(1f).aspectRatio(1f, matchHeightConstraintsFirst = true))
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     FilterChip(selected = d.keylock, onClick = { vm.setKeylock(i, !d.keylock) }, label = { Text("Keylock") })
                     FilterChip(selected = scratchMode, onClick = { scratchMode = true }, label = { Text("刮盤") })
@@ -183,10 +188,12 @@ private fun androidx.compose.foundation.layout.ColumnScope.ReadyDeck(i: Int, d: 
                     val mod = Modifier.weight(1f).height(52.dp)
                     if (on) {
                         Button(onClick = { vm.toggleMute(i, s) }, modifier = mod, shape = RoundedCornerShape(12.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = STEM_COLORS[s])) { Text(STEM_LABELS[s], maxLines = 1) }
+                            contentPadding = PAD_PADDING,
+                            colors = ButtonDefaults.buttonColors(containerColor = STEM_COLORS[s])) { Text(STEM_LABELS[s], maxLines = 1, softWrap = false) }
                     } else {
-                        OutlinedButton(onClick = { vm.toggleMute(i, s) }, modifier = mod, shape = RoundedCornerShape(12.dp)) {
-                            Text(STEM_LABELS[s], maxLines = 1)
+                        OutlinedButton(onClick = { vm.toggleMute(i, s) }, modifier = mod, shape = RoundedCornerShape(12.dp),
+                            contentPadding = PAD_PADDING) {
+                            Text(STEM_LABELS[s], maxLines = 1, softWrap = false)
                         }
                     }
                     FilterChip(selected = d.solo[s], onClick = { vm.toggleSolo(i, s) }, label = { Text("S") },
