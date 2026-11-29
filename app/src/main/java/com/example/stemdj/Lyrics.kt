@@ -13,6 +13,9 @@ import java.net.URLEncoder
 /** One timed line of LRC lyrics. */
 data class LyricLine(val timeMs: Long, val text: String)
 
+/** A word (Latin) or character (CJK) as sung, from the Mac's Whisper alignment. */
+data class LyricWord(val timeMs: Long, val durMs: Long, val text: String)
+
 /** Lyrics saved for a song (lyrics.json next to its stems). */
 data class SongLyrics(
     val source: String,             // "LRCLIB"
@@ -26,7 +29,16 @@ data class SongLyrics(
     // "This line starts now" marks (line index -> track ms). Between marks the
     // timing is stretched linearly, so a live or edited version can be lined up.
     val anchors: List<Pair<Int, Long>> = emptyList(),
+    // Per-line word timing (same size as synced) when the Mac aligned the
+    // lyrics to the vocals; empty = line timing only.
+    val words: List<List<LyricWord>> = emptyList(),
 ) {
+    val hasWords get() = words.isNotEmpty() && words.any { it.isNotEmpty() }
+
+    /** Words of line [index] with times in this recording, after marks and offset. */
+    fun wordsOf(index: Int): List<LyricWord> =
+        words.getOrNull(index).orEmpty().map { it.copy(timeMs = warp(it.timeMs) + offsetMs) }
+
     val hasSync get() = synced.isNotEmpty()
 
     /** When line [index] starts in this recording (track ms), after marks and offset. */
@@ -68,6 +80,9 @@ data class SongLyrics(
         put("duration", durationSec); put("plain", plain); put("offsetMs", offsetMs)
         put("synced", JSONArray().apply { synced.forEach { put(JSONArray().put(it.timeMs).put(it.text)) } })
         put("anchors", JSONArray().apply { anchors.forEach { put(JSONArray().put(it.first).put(it.second)) } })
+        if (hasWords) put("words", JSONArray().apply {
+            words.forEach { line -> put(JSONArray().apply { line.forEach { put(JSONArray().put(it.timeMs).put(it.durMs).put(it.text)) } }) }
+        })
     }
 
     companion object {
@@ -82,7 +97,36 @@ data class SongLyrics(
             anchors = o.optJSONArray("anchors")?.let { a ->
                 (0 until a.length()).map { i -> a.getJSONArray(i).let { it.getInt(0) to it.getLong(1) } }
             }.orEmpty(),
+            words = o.optJSONArray("words")?.let { a ->
+                (0 until a.length()).map { i ->
+                    val line = a.getJSONArray(i)
+                    (0 until line.length()).map { j -> line.getJSONArray(j).let { LyricWord(it.getLong(0), it.getLong(1), it.getString(2)) } }
+                }
+            }.orEmpty(),
         )
+
+        /**
+         * lyrics.json from the Mac: {source: aligned|lrclib|whisper, trackName,
+         * artistName, matched, lines: [{t, text, words: [{t, d, w}]}]}.
+         */
+        fun fromMac(json: String): SongLyrics? = runCatching {
+            val o = JSONObject(json)
+            val a = o.getJSONArray("lines")
+            val lines = (0 until a.length()).map { a.getJSONObject(it) }
+            if (lines.isEmpty()) return null
+            val src = o.optString("source")
+            SongLyrics(
+                source = when (src) { "aligned" -> "Mac 對齊"; "whisper" -> "Mac 聽寫"; else -> "LRCLIB（Mac）" },
+                id = 0, trackName = o.optString("trackName"), artistName = o.optString("artistName"), durationSec = 0.0,
+                synced = lines.map { LyricLine(it.optLong("t"), it.optString("text")) },
+                plain = lines.joinToString("\n") { it.optString("text") },
+                words = lines.map { l ->
+                    val w = l.optJSONArray("words") ?: JSONArray()
+                    (0 until w.length()).map { j -> w.getJSONObject(j).let { LyricWord(it.optLong("t"), it.optLong("d"), it.optString("w")) } }
+                }.takeIf { ws -> ws.any { it.isNotEmpty() } }.orEmpty(),
+            )
+        }.getOrNull()
+
     }
 }
 
@@ -123,6 +167,37 @@ object LrcParser {
  * LRCLIB (https://lrclib.net): free, open lyrics database with time-synced
  * LRC lyrics; no API key. Blocking calls: use from Dispatchers.IO.
  */
+/**
+ * "Which song has this line?": LRCLIB only searches titles, so a line someone
+ * heard goes to Genius' lyric search (the one genius.com uses, no key). Only
+ * title and artist are taken from it; the lyrics still come from LRCLIB.
+ */
+object GeniusLookup {
+    fun songsWithLine(line: String): List<Pair<String, String>> {
+        val c = URL("https://genius.com/api/search/lyric?q=" + URLEncoder.encode(line.trim(), "UTF-8"))
+            .openConnection() as HttpURLConnection
+        c.connectTimeout = 8000
+        c.readTimeout = 15000
+        c.setRequestProperty("User-Agent", "StemDJ (https://github.com/znikang/ai-stemdj)")
+        try {
+            if (c.responseCode != 200) throw java.io.IOException("Genius HTTP ${c.responseCode}")
+            val resp = JSONObject(c.inputStream.bufferedReader().use { it.readText() }).optJSONObject("response") ?: return emptyList()
+            val hits = mutableListOf<JSONObject>()
+            resp.optJSONArray("hits")?.let { a -> for (i in 0 until a.length()) hits += a.getJSONObject(i) }
+            resp.optJSONArray("sections")?.let { s ->
+                for (i in 0 until s.length()) s.getJSONObject(i).optJSONArray("hits")?.let { a -> for (j in 0 until a.length()) hits += a.getJSONObject(j) }
+            }
+            return hits.mapNotNull { h ->
+                val r = h.optJSONObject("result") ?: return@mapNotNull null
+                val title = r.optString("title").ifBlank { return@mapNotNull null }
+                title to (r.optJSONObject("primary_artist")?.optString("name").orEmpty())
+            }.distinct()
+        } finally {
+            c.disconnect()
+        }
+    }
+}
+
 object LrcLib {
     private const val BASE = "https://lrclib.net/api"
     private const val UA = "StemDJ (https://github.com/znikang/ai-stemdj)"

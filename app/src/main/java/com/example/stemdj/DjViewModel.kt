@@ -421,10 +421,11 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) {
             val t0 = System.nanoTime()
             try {
-                mac.separate(uri, title, repo.stemDir(key, Engine.MAC)) { stage, p ->
+                val macId = mac.separate(uri, title, repo.stemDir(key, Engine.MAC)) { stage, p ->
                     setMacJob(MacJob(key, title, stage, p))
                     updateDeckIf(deck, key) { it.copy(status = DeckStatus.Separating, stage = stage, progress = p) }
                 }
+                pollMacLyrics(key, macId)
                 setMacJob(MacJob(key, title, "完成，已加入曲庫", 1f, done = true))
                 val secs = (System.nanoTime() - t0) / 1e9f
                 if (_state.value.decks[deck].key == key) loadDeck(deck, key, Engine.MAC, secs)
@@ -454,6 +455,11 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
         }
         fetchLyrics(deck, song.key, song.uri ?: Uri.EMPTY, song.name)
         loadDeck(deck, song.key, engine, null)
+        // Separated on the Mac but its word-timed lyrics never arrived (Mac was busy or off).
+        if (engine.isMac) viewModelScope.launch(Dispatchers.IO) {
+            val id = runCatching { java.io.File(repo.stemDir(song.key, Engine.MAC), "mac_id").readText().trim() }.getOrNull()
+            if (!id.isNullOrEmpty() && lyricsStore.load(song.key)?.hasWords != true) pollMacLyrics(song.key, id)
+        }
     }
 
     fun deleteSong(song: LibrarySong) {
@@ -495,11 +501,57 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /**
+     * Waits for the Mac's lyrics (LRCLIB text lined up to the vocals by Whisper,
+     * per word) and uses them instead of the phone's line-timed LRCLIB result.
+     */
+    private fun pollMacLyrics(key: String, id: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val deadline = System.currentTimeMillis() + 20 * 60_000L  // first run downloads Whisper
+            while (isActive && System.currentTimeMillis() < deadline) {
+                when (val r = mac.lyrics(id)) {
+                    is MacClient.MacLyrics.Ready -> { useMacLyrics(key, r.json); return@launch }
+                    MacClient.MacLyrics.Pending -> forDecksWith(key) {
+                        if (it.lyrics == null) it.copy(lyricsStatus = "Mac 正在用人聲對歌詞時間…") else it
+                    }
+                    else -> return@launch
+                }
+                delay(5000)
+            }
+        }
+    }
+
+    private fun useMacLyrics(key: String, json: String) {
+        val l = SongLyrics.fromMac(json) ?: return
+        val old = lyricsStore.load(key)
+        // Aligned = LRCLIB text with this recording's timing: always better. Heard-only
+        // text (may have typos) or plain LRCLIB timing only when there was nothing.
+        val use = l.source == "Mac 對齊" || old == null || (!old.hasSync && l.hasSync)
+        if (!use) {
+            forDecksWith(key) { if (it.lyrics == null) it.copy(lyricsStatus = "") else it }
+            return
+        }
+        lyricsStore.save(key, l)
+        forDecksWith(key) { it.copy(lyrics = l, lyricsStatus = "") }
+    }
+
+    private fun forDecksWith(key: String, f: (DeckUi) -> DeckUi) {
+        for (d in 0..1) updateDeckIf(d, key, f)
+    }
+
     /** Manual search from the lyrics dialog. */
     suspend fun searchLyrics(title: String, artist: String, durationSec: Double): List<LrcLib.Hit> =
         withContext(Dispatchers.IO) {
             val hits = LrcLib.search(title, artist).ifEmpty { if (artist.isNotBlank()) LrcLib.search("$artist $title") else emptyList() }
             LrcLib.rank(hits, durationSec)
+        }
+
+    /** "I only know a line": Genius finds the song, LRCLIB has the lyrics. */
+    suspend fun searchLyricsByLine(line: String, durationSec: Double): List<LrcLib.Hit> =
+        withContext(Dispatchers.IO) {
+            val songs = GeniusLookup.songsWithLine(line).take(5)
+            val hits = songs.flatMap { (t, a) -> runCatching { LrcLib.search(t, a) }.getOrDefault(emptyList()) }
+            LrcLib.rank(hits.distinctBy { it.id }, durationSec)
         }
 
     fun pickLyrics(deck: Int, hit: LrcLib.Hit, title: String, artist: String) {

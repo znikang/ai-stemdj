@@ -438,10 +438,16 @@ internal fun LyricsBar(i: Int, d: DeckUi, vm: DjViewModel) {
         Column(Modifier.weight(1f)) {
             when {
                 l != null && l.hasSync -> {
-                    val idx = l.lineAt((d.position * 1000).toLong())
+                    val now = (d.position * 1000).toLong()
+                    val idx = l.lineAt(now)
                     val cur = l.synced.getOrNull(idx)?.text?.ifBlank { "♪" } ?: "♪"
                     val next = l.synced.getOrNull(idx + 1)?.text.orEmpty()
-                    Text(cur, style = MaterialTheme.typography.titleMedium, maxLines = 2)
+                    val words = if (idx >= 0) l.wordsOf(idx) else emptyList()
+                    if (words.isNotEmpty()) {
+                        Text(karaoke(words, now, MaterialTheme.colorScheme.primary), style = MaterialTheme.typography.titleMedium, maxLines = 2)
+                    } else {
+                        Text(cur, style = MaterialTheme.typography.titleMedium, maxLines = 2)
+                    }
                     if (next.isNotBlank()) Text(next, style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
                 }
@@ -456,12 +462,27 @@ internal fun LyricsBar(i: Int, d: DeckUi, vm: DjViewModel) {
     if (open) LyricsDialog(i, d, vm) { open = false }
 }
 
+/** The current line with the part already sung coloured, word by word. */
+internal fun karaoke(words: List<LyricWord>, nowMs: Long, sung: androidx.compose.ui.graphics.Color) =
+    androidx.compose.ui.text.buildAnnotatedString {
+        for (w in words) {
+            val latin = (w.text.firstOrNull()?.code ?: 0) < 0x2E80
+            val txt = if (latin) w.text + " " else w.text
+            if (nowMs >= w.timeMs + w.durMs / 2) {
+                pushStyle(androidx.compose.ui.text.SpanStyle(color = sung))
+                append(txt)
+                pop()
+            } else append(txt)
+        }
+    }
+
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 private fun LyricsDialog(i: Int, d: DeckUi, vm: DjViewModel, onDismiss: () -> Unit) {
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     var title by remember { mutableStateOf(d.tags?.title ?: d.title.substringBeforeLast('.')) }
     var artist by remember { mutableStateOf(d.tags?.artist.orEmpty()) }
+    var heardLine by remember { mutableStateOf("") }
     var searching by remember { mutableStateOf(false) }
     var hits by remember { mutableStateOf<List<LrcLib.Hit>?>(null) }
     var err by remember { mutableStateOf<String?>(null) }
@@ -486,13 +507,32 @@ private fun LyricsDialog(i: Int, d: DeckUi, vm: DjViewModel, onDismiss: () -> Un
                         },
                         enabled = title.isNotBlank() && !searching,
                     ) { Text(if (searching) "搜尋中…" else "搜尋") }
+                    OutlinedTextField(heardLine, { heardLine = it }, label = { Text("不知道歌名？打一句聽到的歌詞") },
+                        singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedButton(
+                        onClick = {
+                            searching = true; err = null
+                            scope.launch {
+                                try {
+                                    hits = vm.searchLyricsByLine(heardLine, d.duration.toDouble())
+                                } catch (e: Exception) { err = e.message ?: "網路錯誤" }
+                                searching = false
+                            }
+                        },
+                        enabled = heardLine.isNotBlank() && !searching,
+                    ) { Text("用歌詞找歌") }
                     err?.let { Text("搜尋失敗：$it", color = MaterialTheme.colorScheme.error) }
                     hits?.let { list ->
                         if (list.isEmpty()) Text("沒找到。試試只填歌名，或換成原文歌名。")
                         androidx.compose.foundation.lazy.LazyColumn(Modifier.heightIn(max = 320.dp)) {
                             items(list.size) { k ->
                                 val h = list[k]
-                                Column(Modifier.fillMaxWidth().clickable { vm.pickLyrics(i, h, title, artist); onDismiss() }.padding(vertical = 8.dp)) {
+                                Column(Modifier.fillMaxWidth().clickable {
+                                    // Found by a heard line: the hit's own title/artist are the song's tags.
+                                    val byLine = heardLine.isNotBlank()
+                                    vm.pickLyrics(i, h, if (byLine) h.trackName else title, if (byLine) h.artistName else artist)
+                                    onDismiss()
+                                }.padding(vertical = 8.dp)) {
                                     Text("${h.trackName} · ${h.artistName}", style = MaterialTheme.typography.bodyMedium, maxLines = 2)
                                     Text(
                                         "${fmt(h.durationSec.toFloat())}" + (if (d.duration > 0) "（這首 ${fmt(d.duration)}）" else "") +

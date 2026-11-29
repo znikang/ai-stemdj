@@ -100,7 +100,7 @@ class MacClient(private val context: Context) {
      * Sends [uri] to the Mac, waits for BS-RoFormer SW and downloads the stems
      * (drums bass other vocals guitar piano .wav) into [outDir].
      */
-    suspend fun separate(uri: Uri, title: String, outDir: File, onStage: (String, Float) -> Unit) {
+    suspend fun separate(uri: Uri, title: String, outDir: File, onStage: (String, Float) -> Unit): String {
         val mac = pairedAddress() ?: throw IOException("還沒有配對 Mac（到「Mac」分頁配對）")
         // 1. upload
         onStage("上傳到 ${mac.name}", 0f)
@@ -153,15 +153,28 @@ class MacClient(private val context: Context) {
             conn.disconnect()
             if (!tmp.renameTo(File(outDir, "$name.wav"))) throw IOException("存不了 $name")
         }
+        File(outDir, "mac_id").writeText(id)  // to ask for the lyrics later
         onStage("完成", 1f)
+        return id
     }
 
-    /** Lyrics the Mac made (Whisper / aligned), or null. */
-    fun lyricsJson(key: String): String? = runCatching {
-        val mac = pairedAddress() ?: return null
-        val c = open(mac, "GET", "/jobs/$key/lyrics")
-        if (c.responseCode == 200) readResponse(c) else null
-    }.getOrNull()
+    sealed interface MacLyrics {
+        data class Ready(val json: String) : MacLyrics
+        data object Pending : MacLyrics   // Whisper still running
+        data object None : MacLyrics      // the Mac found nothing
+        data object Offline : MacLyrics
+    }
+
+    /** Lyrics the Mac made for job [id] (Whisper-aligned), if any yet. */
+    fun lyrics(id: String): MacLyrics = runCatching {
+        val mac = pairedAddress() ?: return MacLyrics.Offline
+        val c = open(mac, "GET", "/jobs/$id/lyrics")
+        when (c.responseCode) {
+            200 -> MacLyrics.Ready(readResponse(c))
+            202 -> MacLyrics.Pending.also { c.disconnect() }
+            else -> MacLyrics.None.also { c.disconnect() }
+        }
+    }.getOrElse { MacLyrics.Offline }
 
     private fun open(mac: MacService, method: String, path: String, auth: Boolean = true): HttpURLConnection {
         val c = URL("http://${mac.host}:${mac.port}$path").openConnection() as HttpURLConnection
