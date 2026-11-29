@@ -184,12 +184,9 @@ private fun androidx.compose.foundation.layout.ColumnScope.ReadyDeck(i: Int, d: 
         },
     )
 
-    // Stem pads, 3 per row: tap = mute / unmute, long-press = solo.
-    for (row in (0 until d.stems).chunked(3)) {
-        Row(Modifier.fillMaxWidth().height(52.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            for (s in row) StemPad(i, s, d, vm, Modifier.weight(1f).fillMaxHeight())
-            repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
-        }
+    // Stem pads with icons, all in one row: tap = mute / unmute, long-press = solo.
+    Row(Modifier.fillMaxWidth().height(52.dp), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+        for (s in 0 until d.stems) StemPad(i, s, d, vm, Modifier.weight(1f).fillMaxHeight())
     }
 
     // CUE outside, PLAY inside.
@@ -226,7 +223,7 @@ internal fun ToggleBox(label: String, on: Boolean, modifier: Modifier, onClick: 
     }
 }
 
-/** Stem pad: tap mutes / unmutes, long-press solos (white frame + 「獨奏」). */
+/** Stem pad (icon): tap mutes / unmutes, long-press solos (white frame + S badge). */
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 internal fun StemPad(i: Int, s: Int, d: DeckUi, vm: DjViewModel, modifier: Modifier) {
@@ -248,11 +245,13 @@ internal fun StemPad(i: Int, s: Int, d: DeckUi, vm: DjViewModel, modifier: Modif
             ),
         contentAlignment = Alignment.Center,
     ) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Text(STEM_LABELS[s], maxLines = 1, softWrap = false, style = MaterialTheme.typography.titleSmall,
-                color = if (on) Color(0xFF0F1115) else MaterialTheme.colorScheme.onSurfaceVariant)
-            if (solo) Text("獨奏", style = MaterialTheme.typography.labelSmall, color = if (on) Color(0xFF0F1115) else Color.White)
-        }
+        StemIcon(s, if (on) Color(0xFF0F1115) else STEM_COLORS[s], Modifier.size(26.dp))
+        // Solo badge in the corner.
+        if (solo) Box(
+            Modifier.align(Alignment.TopEnd).padding(3.dp).size(16.dp).clip(androidx.compose.foundation.shape.CircleShape)
+                .background(Color.White),
+            contentAlignment = Alignment.Center,
+        ) { Text("S", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, color = Color(0xFF0F1115)) }
     }
 }
 

@@ -636,10 +636,8 @@ private fun DeckControls(i: Int, d: DeckUi, vm: DjViewModel) {
 
     // Stem pads: tap = mute / unmute, long-press = solo. Lit = audible.
     Text("點一下靜音，長按獨奏", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-    for (row in padRows(d.stems)) {
-        Row(Modifier.fillMaxWidth().height(56.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            for (s in row) StemPad(i, s, d, vm, Modifier.weight(1f).fillMaxHeight())
-        }
+    Row(Modifier.fillMaxWidth().height(52.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        for (s in 0 until d.stems) StemPad(i, s, d, vm, Modifier.weight(1f).fillMaxHeight())
     }
 
     Text("音量", style = MaterialTheme.typography.labelMedium)
