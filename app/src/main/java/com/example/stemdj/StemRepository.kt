@@ -6,6 +6,7 @@ import android.provider.OpenableColumns
 import java.io.File
 import java.io.FileNotFoundException
 import java.security.MessageDigest
+import org.json.JSONObject
 
 /**
  * Where things live on disk:
@@ -15,9 +16,39 @@ import java.security.MessageDigest
  * <key> is a hash of the file's first 256 KB + its size, so the same song
  * picked again (even from another folder) is not separated twice.
  */
+/** A song in the library: every folder under stems/ with at least one finished separation. */
+data class LibrarySong(val key: String, val name: String, val uri: Uri?, val engines: List<Engine>, val added: Long)
+
 class StemRepository(private val context: Context) {
 
     private val stemsRoot = File(context.filesDir, "stems")
+
+    /** meta.json: display name and source uri, written at import (first import date kept). */
+    fun saveMeta(key: String, name: String, uri: Uri) {
+        val dir = File(stemsRoot, key).apply { mkdirs() }
+        val f = File(dir, "meta.json")
+        val added = runCatching { JSONObject(f.readText()).optLong("added") }.getOrNull()?.takeIf { it > 0 }
+            ?: System.currentTimeMillis()
+        f.writeText(JSONObject().put("name", name).put("uri", uri.toString()).put("added", added).toString())
+    }
+
+    fun listSongs(): List<LibrarySong> =
+        (stemsRoot.listFiles()?.filter { it.isDirectory } ?: emptyList()).mapNotNull { dir ->
+            val key = dir.name
+            val engines = Engine.entries.filter { isSeparated(key, it) }
+            if (engines.isEmpty()) return@mapNotNull null
+            val meta = runCatching { JSONObject(File(dir, "meta.json").readText()) }.getOrNull()
+            val tagsTitle = runCatching { JSONObject(File(dir, "tags.json").readText()).optString("title") }.getOrNull()
+            LibrarySong(
+                key = key,
+                name = meta?.optString("name")?.takeIf { it.isNotBlank() } ?: tagsTitle?.takeIf { it.isNotBlank() } ?: key.take(8),
+                uri = meta?.optString("uri")?.takeIf { it.isNotBlank() }?.let(Uri::parse),
+                engines = engines,
+                added = meta?.optLong("added") ?: dir.lastModified(),
+            )
+        }.sortedByDescending { it.added }
+
+    fun deleteSong(key: String) { File(stemsRoot, key).deleteRecursively() }
 
     fun keyFor(uri: Uri): String {
         val md = MessageDigest.getInstance("SHA-1")

@@ -364,7 +364,7 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
     fun importTrack(deck: Int, uri: Uri, engine: Engine = _state.value.engine) {
         if (engine.isNpu && Settings.npuConfig(getApplication(), engine) == null) {
             updateDeck(deck) {
-                DeckUi(status = DeckStatus.Error, error = "請先在上方按「測試 NPU」，找到可用的設定後再用 NPU 分軌")
+                DeckUi(status = DeckStatus.Error, error = "請先到「設定」分頁按「測試 NPU」，找到可用的設定後再用 NPU 分軌")
             }
             return
         }
@@ -374,6 +374,7 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 val key = repo.keyFor(uri)
                 val title = repo.displayName(uri)
+                runCatching { repo.saveMeta(key, title, uri) }
                 updateDeck(deck) { it.copy(title = title, key = key) }
                 fetchLyrics(deck, key, uri, title)
                 if (repo.isSeparated(key, engine)) {
@@ -389,6 +390,36 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun cancelSeparation() = SeparationService.cancelCurrent(getApplication())
+
+    // ---------------------------------------------------------------- library
+
+    private val _library = MutableStateFlow<List<LibrarySong>>(emptyList())
+    val library: StateFlow<List<LibrarySong>> = _library
+
+    fun refreshLibrary() {
+        viewModelScope.launch(Dispatchers.IO) { _library.value = repo.listSongs() }
+    }
+
+    /** Loads already separated stems of a library song onto a deck. */
+    fun loadFromLibrary(deck: Int, song: LibrarySong, engine: Engine) {
+        NativeBridge.setPlaying(h, deck, false)
+        updateDeck(deck) {
+            DeckUi(status = DeckStatus.Loading, stage = "載入 stems", title = song.name, key = song.key, uri = song.uri, engine = engine)
+        }
+        fetchLyrics(deck, song.key, song.uri ?: Uri.EMPTY, song.name)
+        loadDeck(deck, song.key, engine, null)
+    }
+
+    fun deleteSong(song: LibrarySong) {
+        for (d in 0..1) if (_state.value.decks[d].key == song.key) {
+            NativeBridge.setPlaying(h, d, false)
+            updateDeck(d) { DeckUi() }
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            repo.deleteSong(song.key)
+            _library.value = repo.listSongs()
+        }
+    }
 
     // ----------------------------------------------------------------- lyrics
 

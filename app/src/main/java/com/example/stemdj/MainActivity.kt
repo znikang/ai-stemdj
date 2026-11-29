@@ -171,42 +171,57 @@ fun DjScreen(vm: DjViewModel = viewModel()) {
         vm.messages.collect { android.widget.Toast.makeText(context, it, android.widget.Toast.LENGTH_LONG).show() }
     }
 
-    // Unfolded (or any wide screen) in landscape: the two-handed DJ layout.
+    // Unfolded Fold (inner screen is ~square, either way up): two-handed DJ layout.
     val conf = androidx.compose.ui.platform.LocalConfiguration.current
-    if (conf.screenWidthDp > conf.screenHeightDp && conf.screenWidthDp >= 600) {
-        Scaffold { padding ->
-            androidx.compose.foundation.layout.Box(Modifier.padding(padding)) {
-                DjLandscape(state, vm, (context.applicationContext as StemDJApp).versionLabel) { deck ->
-                    pickers[deck].launch(arrayOf("audio/*"))
+    val wide = conf.screenWidthDp >= 600
+    var tab by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(0) }
+    val importTo: (Int) -> Unit = { deck -> pickers[deck].launch(arrayOf("audio/*")) }
+
+    Scaffold(
+        bottomBar = { if (!wide) TabBar(tab, { tab = it }, compact = false) },
+    ) { padding ->
+        Column(Modifier.fillMaxSize().padding(padding)) {
+            if (wide) {
+                Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    TabBar(tab, { tab = it }, compact = true)
+                    Spacer(Modifier.weight(1f))
+                    Text(
+                        "StemDJ · ${(context.applicationContext as StemDJApp).versionLabel}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            androidx.compose.foundation.layout.Box(Modifier.weight(1f).fillMaxWidth()) {
+                when (tab) {
+                    0 -> if (wide) DjLandscape(state, vm, importTo) else DjPortrait(state, vm, importTo)
+                    1 -> LibraryTab(vm, importTo, onLoaded = { tab = 0 })
+                    2 -> MacTab()
+                    else -> SettingsTab(state, vm)
                 }
             }
         }
-        return
     }
+}
 
-    Scaffold { padding ->
-        Column(
-            Modifier.fillMaxSize().padding(padding).padding(12.dp).verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Text(
-                "StemDJ · ${(context.applicationContext as StemDJApp).versionLabel}",
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            EngineSelector(state, vm)
-            state.decks.forEachIndexed { i, deck ->
-                DeckCard(i, deck, state.engine, vm, onImport = { pickers[i].launch(arrayOf("audio/*")) })
-            }
-            Card(Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(12.dp)) {
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text("A"); Text("Crossfader"); Text("B")
-                    }
-                    Slider(value = state.crossfader, onValueChange = vm::setCrossfader)
-                    TextButton(onClick = { vm.setCrossfader(0.5f) }, modifier = Modifier.align(Alignment.CenterHorizontally)) {
-                        Text("置中")
-                    }
+/** Folded phone: the two decks stacked, crossfader below. */
+@Composable
+private fun DjPortrait(state: DjUiState, vm: DjViewModel, importTo: (Int) -> Unit) {
+    Column(
+        Modifier.fillMaxSize().padding(12.dp).verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        state.decks.forEachIndexed { i, deck ->
+            DeckCard(i, deck, state.engine, vm, onImport = { importTo(i) })
+        }
+        Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(12.dp)) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text("A"); Text("Crossfader"); Text("B")
+                }
+                Slider(value = state.crossfader, onValueChange = vm::setCrossfader)
+                TextButton(onClick = { vm.setCrossfader(0.5f) }, modifier = Modifier.align(Alignment.CenterHorizontally)) {
+                    Text("置中")
                 }
             }
         }

@@ -68,26 +68,11 @@ private val DECK_ACCENT = listOf(Color(0xFF5B8CFF), Color(0xFF4CC38A))
  * the thumbs holding the phone.
  */
 @Composable
-fun DjLandscape(state: DjUiState, vm: DjViewModel, versionLabel: String, onImport: (Int) -> Unit) {
-    var settings by remember { mutableStateOf(false) }
-    Column(Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("StemDJ · $versionLabel", style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
-            TextButton(onClick = { settings = true }) { Text("引擎設定") }
-        }
-        Row(Modifier.weight(1f).fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            DeckPanel(0, state.decks[0], state.engine, vm, mirrored = false, onImport = { onImport(0) }, modifier = Modifier.weight(1f).fillMaxHeight())
-            MixerPanel(state, vm, Modifier.width(150.dp).fillMaxHeight())
-            DeckPanel(1, state.decks[1], state.engine, vm, mirrored = true, onImport = { onImport(1) }, modifier = Modifier.weight(1f).fillMaxHeight())
-        }
-    }
-    if (settings) {
-        AlertDialog(
-            onDismissRequest = { settings = false },
-            text = { Column(Modifier.verticalScroll(rememberScrollState())) { EngineSelector(state, vm) } },
-            confirmButton = { TextButton(onClick = { settings = false }) { Text("關閉") } },
-        )
+fun DjLandscape(state: DjUiState, vm: DjViewModel, onImport: (Int) -> Unit) {
+    Row(Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        DeckPanel(0, state.decks[0], state.engine, vm, mirrored = false, onImport = { onImport(0) }, modifier = Modifier.weight(1f).fillMaxHeight())
+        MixerPanel(state, vm, Modifier.width(150.dp).fillMaxHeight())
+        DeckPanel(1, state.decks[1], state.engine, vm, mirrored = true, onImport = { onImport(1) }, modifier = Modifier.weight(1f).fillMaxHeight())
     }
 }
 
