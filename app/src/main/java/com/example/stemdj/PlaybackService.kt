@@ -19,6 +19,8 @@ import androidx.core.app.ServiceCompat
 /** Play / pause from outside the app (notification, lock screen, headset): set by the view model. */
 object PlaybackControl {
     @Volatile var setPlaying: ((Boolean) -> Unit)? = null
+    /** The activity is on screen (between onStart and onStop). */
+    @Volatile var appVisible = true
 }
 
 /**

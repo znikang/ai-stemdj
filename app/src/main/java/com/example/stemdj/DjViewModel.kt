@@ -85,6 +85,7 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
 
     private var playbackService = false  // PlaybackService running
     private var lastAnyPlaying = false
+    private var idleHidden = 0           // poll ticks paused while the app is hidden
 
     init {
         for (d in 0..1) NativeBridge.setKeylock(h, d, _state.value.decks[d].keylock)
@@ -124,6 +125,10 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
                 lastAnyPlaying = anyPlaying
+                // Paused in the background for a minute: close the audio output (battery).
+                // Play from the notification / headset opens it again.
+                idleHidden = if (!PlaybackControl.appVisible && !anyPlaying) idleHidden + 1 else 0
+                if (idleHidden == 30 * 60) NativeBridge.stop(h)
                 if (++tick % 30 == 0) NativeBridge.collectGarbage(h)
                 delay(33)
             }
@@ -519,7 +524,10 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
             viewModelScope.launch {
                 val st = _state.value
                 val d = onAirDeck(st) ?: return@launch
-                if (on) NativeBridge.setPlaying(h, d, true)
+                if (on) {
+                    NativeBridge.start(h)  // audio may have been closed in the background
+                    NativeBridge.setPlaying(h, d, true)
+                }
                 else for (k in 0..1) if (st.decks[k].playing) NativeBridge.setPlaying(h, k, false)
             }
         }

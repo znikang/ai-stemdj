@@ -115,15 +115,17 @@ class MainActivity : ComponentActivity() {
         vm.importTrack(0, Uri.fromFile(File(filesDir, name)), engine)
     }
 
-    // MVP: audio runs while the app is visible. Background playback would need
-    // its own foreground service (type mediaPlayback).
+    // Audio keeps running in the background while a deck plays (PlaybackService
+    // keeps the process alive); it is only closed here when nothing plays.
     override fun onStart() {
         super.onStart()
+        PlaybackControl.appVisible = true
         NativeBridge.start(native)
     }
 
     override fun onStop() {
-        NativeBridge.stop(native)
+        PlaybackControl.appVisible = false
+        if (vm.state.value.decks.none { it.playing }) NativeBridge.stop(native)
         super.onStop()
     }
 }
