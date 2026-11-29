@@ -60,6 +60,8 @@ data class DjUiState(
     val crossfader: Float = 0.5f,
     val engine: Engine = Engine.ONNX,
     val npuTest: NpuTest = NpuTest(),
+    val useMac: Boolean = false,          // 曲庫: import with the Mac instead of the phone engine
+    val macJobs: List<MacJob> = emptyList(),
 )
 
 class DjViewModel(app: Application) : AndroidViewModel(app) {
@@ -361,7 +363,10 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Imports [uri] into [deck], separating with [engine] (default: the selected one). */
-    fun importTrack(deck: Int, uri: Uri, engine: Engine = _state.value.engine) {
+    fun setUseMac(on: Boolean) = _state.update { it.copy(useMac = on) }
+
+    fun importTrack(deck: Int, uri: Uri, engineArg: Engine? = null) {
+        val engine = engineArg ?: if (_state.value.useMac) Engine.MAC else _state.value.engine
         if (engine.isNpu && Settings.npuConfig(getApplication(), engine) == null) {
             updateDeck(deck) {
                 DeckUi(status = DeckStatus.Error, error = "請先到「設定」分頁按「測試 NPU」，找到可用的設定後再用 NPU 分軌")
@@ -381,7 +386,8 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
                     loadDeck(deck, key, engine, null) // cached: instant
                 } else {
                     updateDeck(deck) { it.copy(status = DeckStatus.Separating, stage = "排隊中", progress = 0f) }
-                    SeparationService.enqueue(getApplication(), uri, key, title, engine)
+                    if (engine.isMac) separateOnMac(deck, key, uri, title)
+                    else SeparationService.enqueue(getApplication(), uri, key, title, engine)
                 }
             } catch (e: Exception) {
                 updateDeck(deck) { it.copy(status = DeckStatus.Error, error = e.message ?: "無法讀取檔案") }
@@ -390,6 +396,46 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun cancelSeparation() = SeparationService.cancelCurrent(getApplication())
+
+    // -------------------------------------------------------------------- Mac
+
+    val mac = MacClient(app)
+    init { mac.startDiscovery() }
+
+    override fun onCleared() {
+        mac.stopDiscovery()
+        super.onCleared()
+    }
+
+    /** Pairs with the code shown on the Mac; returns an error text or null. */
+    suspend fun pairMac(m: MacService, code: String): String? = withContext(Dispatchers.IO) {
+        try { mac.pair(m, code); null } catch (e: Exception) { e.message ?: "配對失敗" }
+    }
+
+    private fun setMacJob(job: MacJob) = _state.update { s ->
+        s.copy(macJobs = (s.macJobs.filterNot { it.key == job.key } + job).takeLast(20))
+    }
+
+    /** Upload -> BS-RoFormer SW on the Mac -> download the 6 stems -> load the deck. */
+    private fun separateOnMac(deck: Int, key: String, uri: Uri, title: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val t0 = System.nanoTime()
+            try {
+                mac.separate(uri, title, repo.stemDir(key, Engine.MAC)) { stage, p ->
+                    setMacJob(MacJob(key, title, stage, p))
+                    updateDeckIf(deck, key) { it.copy(status = DeckStatus.Separating, stage = stage, progress = p) }
+                }
+                setMacJob(MacJob(key, title, "完成，已加入曲庫", 1f, done = true))
+                val secs = (System.nanoTime() - t0) / 1e9f
+                if (_state.value.decks[deck].key == key) loadDeck(deck, key, Engine.MAC, secs)
+                refreshLibrary()
+            } catch (e: Exception) {
+                val msg = e.message ?: "Mac 連線失敗"
+                setMacJob(MacJob(key, title, "失敗", 0f, error = msg))
+                updateDeckIf(deck, key) { it.copy(status = DeckStatus.Error, error = msg) }
+            }
+        }
+    }
 
     // ---------------------------------------------------------------- library
 

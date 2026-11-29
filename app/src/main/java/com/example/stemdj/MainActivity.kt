@@ -197,7 +197,7 @@ fun DjScreen(vm: DjViewModel = viewModel()) {
                 when (tab) {
                     0 -> if (wide) DjLandscape(state, vm, importTo) else DjPortrait(state, vm, importTo)
                     1 -> LibraryTab(vm, importTo, onLoaded = { tab = 0 })
-                    2 -> MacTab()
+                    2 -> MacTab(state, vm)
                     else -> SettingsTab(state, vm)
                 }
             }

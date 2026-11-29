@@ -15,7 +15,11 @@ enum class Engine(val id: Int, val label: String, val modelAsset: String, val di
     NPU(2, "NPU", "htdemucs_parts.txt", "npu"),
     ONNX(1, "ONNX (CPU)", "htdemucs_parts.txt", "onnx"),
     DEMUCS_CPP(0, "demucs.cpp", "ggml-model-htdemucs-4s-f16.bin", "demucscpp"),
+    // Separated on the paired Mac (BS-RoFormer SW, 6 stems), see MacClient.
+    MAC(3, "Mac RoFormer", "", "mac", 6),
     ;
+
+    val isMac: Boolean get() = id == 3
 
     val isNpu: Boolean get() = id == 2
 

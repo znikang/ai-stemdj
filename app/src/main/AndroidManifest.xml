@@ -14,7 +14,9 @@
     <application
         android:name=".StemDJApp"
         android:label="@string/app_name"
-        android:theme="@android:style/Theme.Material.NoActionBar">
+        android:theme="@android:style/Theme.Material.NoActionBar"
+        android:usesCleartextTraffic="true">
+        <!-- cleartext: the Mac link is plain HTTP on the local network -->
 
         <!-- FastRPC to the Hexagon DSP, needed by the QNN (NPU) backend. -->
         <uses-native-library android:name="libcdsprpc.so" android:required="false" />

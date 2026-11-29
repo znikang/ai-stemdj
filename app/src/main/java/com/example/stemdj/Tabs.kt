@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -33,6 +34,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -72,6 +74,14 @@ fun LibraryTab(vm: DjViewModel, onImport: (Int) -> Unit, onLoaded: () -> Unit) {
             Text("曲庫", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.weight(1f))
             OutlinedButton(onClick = { onImport(0) }) { Text("匯入到 A") }
             OutlinedButton(onClick = { onImport(1) }) { Text("匯入到 B") }
+        }
+        val state by vm.state.collectAsStateWithLifecycle()
+        val macPaired = vm.mac.pairedName
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("匯入時用", style = MaterialTheme.typography.labelMedium)
+            FilterChip(selected = !state.useMac, onClick = { vm.setUseMac(false) }, label = { Text("手機（4 軌）") })
+            FilterChip(selected = state.useMac, onClick = { vm.setUseMac(true) }, enabled = macPaired != null,
+                label = { Text(if (macPaired != null) "Mac（6 軌）" else "Mac（未配對）") })
         }
         if (songs.isEmpty()) {
             Text("還沒有分好的歌。按「匯入到 A／B」選一首，分完就會出現在這裡。",
@@ -120,20 +130,86 @@ fun LibraryTab(vm: DjViewModel, onImport: (Int) -> Unit, onLoaded: () -> Unit) {
 // ------------------------------------------------------------------ Mac
 
 @Composable
-fun MacTab() {
+fun MacTab(state: DjUiState, vm: DjViewModel) {
+    val found by vm.mac.found.collectAsStateWithLifecycle()
+    var version by remember { mutableStateOf(0) }  // bump after pairing changes (prefs are not observable)
+    val paired = remember(version) { vm.mac.pairedName }
+    var pairing by remember { mutableStateOf<MacService?>(null) }
+    LaunchedEffect(Unit) { vm.mac.startDiscovery() }
     Column(Modifier.fillMaxSize().padding(12.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text("Mac", style = MaterialTheme.typography.headlineSmall)
         Card(shape = RoundedCornerShape(16.dp)) {
             Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Mac 連線還在開發中", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                Text(
-                    "完成後：Mac 打開 StemDJ、在同一個 Wi‑Fi，這裡會自動找到它，第一次輸入 Mac 上顯示的 4 位數字配對。" +
-                        "之後在曲庫匯入時選「Mac RoFormer」，歌會傳給 Mac 用 BS-RoFormer SW 分成 6 軌，再自動傳回來。",
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Text("現在可以先在 Mac app 分好、用匯出功能存檔。", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (paired != null) {
+                    val online = found.any { it.name == paired }
+                    Text("已配對：$paired", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    Text(if (online) "● 在線上（同一個 Wi‑Fi）· BS-RoFormer SW 6 軌" else "○ 目前找不到（Mac 要開著 StemDJ、在同一個 Wi‑Fi）",
+                        color = if (online) androidx.compose.ui.graphics.Color(0xFF30A46C) else MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("在「曲庫」選「匯入時用：Mac」，或 DJ 頁匯入前先選好。", style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    TextButton(onClick = { vm.mac.forget(); version++ }) { Text("取消配對") }
+                } else {
+                    Text("配對 Mac", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    Text("Mac 打開 StemDJ → 工具列的「手機連線」會顯示 4 位數字。", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (found.isEmpty()) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            androidx.compose.material3.CircularProgressIndicator(Modifier.height(18.dp).width(18.dp), strokeWidth = 2.dp)
+                            Text("正在找同一個 Wi‑Fi 上的 Mac…")
+                        }
+                    }
+                    for (m in found) {
+                        OutlinedButton(onClick = { pairing = m }, modifier = Modifier.fillMaxWidth()) { Text("配對「${m.name}」") }
+                    }
+                }
             }
         }
+        if (state.macJobs.isNotEmpty()) {
+            Text("傳給 Mac 的歌", style = MaterialTheme.typography.titleSmall)
+            for (j in state.macJobs.reversed()) {
+                Card(shape = RoundedCornerShape(14.dp)) {
+                    Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(j.title.substringBeforeLast('.'), style = MaterialTheme.typography.titleSmall, maxLines = 1, modifier = Modifier.weight(1f))
+                            Text(j.stage, style = MaterialTheme.typography.bodySmall,
+                                color = if (j.error != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        if (j.error != null) Text(j.error, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                        else if (!j.done) androidx.compose.material3.LinearProgressIndicator(progress = { j.progress }, modifier = Modifier.fillMaxWidth())
+                    }
+                }
+            }
+        }
+    }
+    pairing?.let { m ->
+        var code by remember { mutableStateOf("") }
+        var err by remember { mutableStateOf<String?>(null) }
+        var busy by remember { mutableStateOf(false) }
+        val scope = androidx.compose.runtime.rememberCoroutineScope()
+        AlertDialog(
+            onDismissRequest = { pairing = null },
+            title = { Text("配對「${m.name}」") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("輸入 Mac 上顯示的 4 位數字")
+                    androidx.compose.material3.OutlinedTextField(
+                        code, { code = it.filter(Char::isDigit).take(4) }, singleLine = true,
+                        keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.NumberPassword),
+                    )
+                    err?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                }
+            },
+            confirmButton = {
+                TextButton(enabled = code.length == 4 && !busy, onClick = {
+                    busy = true
+                    scope.launch {
+                        err = vm.pairMac(m, code)
+                        busy = false
+                        if (err == null) { pairing = null; version++ }
+                    }
+                }) { Text(if (busy) "配對中…" else "配對") }
+            },
+            dismissButton = { TextButton(onClick = { pairing = null }) { Text("取消") } },
+        )
     }
 }
 
