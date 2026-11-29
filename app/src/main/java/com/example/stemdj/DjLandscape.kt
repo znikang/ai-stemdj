@@ -5,6 +5,7 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -134,10 +135,13 @@ private fun androidx.compose.foundation.layout.ColumnScope.ReadyDeck(i: Int, d: 
     var scratchMode by remember { mutableStateOf(true) }
     MirrorRow(mirrored, Modifier.fillMaxWidth().weight(1f), 12,
         {
+            // Kept short so the fader gets the height: on the unfolded inner screen in
+            // landscape the deck only has ~170 dp left here.
             Column(Modifier.width(76.dp).fillMaxHeight(), horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                FilterChip(selected = d.keylock, onClick = { vm.setKeylock(i, !d.keylock) }, label = { Text("Keylock") })
-                Text(String.format(Locale.US, "%+.1f%%", (d.tempo - 1f) * 100), style = MaterialTheme.typography.titleSmall)
+                verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                // Tap the readout to go back to 0 %.
+                Text(String.format(Locale.US, "%+.1f%%", (d.tempo - 1f) * 100), style = MaterialTheme.typography.titleSmall,
+                    modifier = Modifier.clickable { vm.setTempo(i, 1f) }.padding(vertical = 2.dp))
                 // CDJ convention: towards you (down) = faster.
                 VerticalFader(
                     value = d.tempo.coerceIn(1f - range, 1f + range), valueRange = (1f - range)..(1f + range),
@@ -152,9 +156,9 @@ private fun androidx.compose.foundation.layout.ColumnScope.ReadyDeck(i: Int, d: 
                         val c = d.tempo.coerceIn(1f - range, 1f + range)
                         if (c != d.tempo) vm.setTempo(i, c)
                     },
+                    modifier = Modifier.height(36.dp),
                     contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 6.dp),
                 ) { Text("±${(range * 100).toInt()}%") }
-                TextButton(onClick = { vm.setTempo(i, 1f) }) { Text("歸零") }
             }
         },
         {
@@ -162,6 +166,7 @@ private fun androidx.compose.foundation.layout.ColumnScope.ReadyDeck(i: Int, d: 
                 verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically)) {
                 JogWheel(i, d, vm, scratchMode, Modifier.weight(1f, fill = false).fillMaxWidth())
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    FilterChip(selected = d.keylock, onClick = { vm.setKeylock(i, !d.keylock) }, label = { Text("Keylock") })
                     FilterChip(selected = scratchMode, onClick = { scratchMode = true }, label = { Text("刮盤") })
                     FilterChip(selected = !scratchMode, onClick = { scratchMode = false }, label = { Text("微調") })
                 }
