@@ -23,26 +23,51 @@ data class SongLyrics(
     val synced: List<LyricLine>,    // empty = plain text only
     val plain: String,
     val offsetMs: Long = 0,         // user adjustment: + = lyrics later
+    // "This line starts now" marks (line index -> track ms). Between marks the
+    // timing is stretched linearly, so a live or edited version can be lined up.
+    val anchors: List<Pair<Int, Long>> = emptyList(),
 ) {
     val hasSync get() = synced.isNotEmpty()
 
+    /** When line [index] starts in this recording (track ms), after marks and offset. */
+    fun timeOf(index: Int): Long = warp(synced[index].timeMs) + offsetMs
+
+    private fun warp(t: Long): Long {
+        if (anchors.isEmpty()) return t
+        val pts = anchors.map { synced[it.first].timeMs to it.second }.sortedBy { it.first }
+        if (t <= pts.first().first) return t + (pts.first().second - pts.first().first)
+        if (t >= pts.last().first) return t + (pts.last().second - pts.last().first)
+        val k = pts.indexOfLast { it.first <= t }
+        val (o0, n0) = pts[k]
+        val (o1, n1) = pts[k + 1]
+        if (o1 == o0) return n0
+        return n0 + (t - o0) * (n1 - n0) / (o1 - o0)
+    }
+
     /** Index of the line being sung at [positionMs] (track time), or -1 before the first line. */
     fun lineAt(positionMs: Long): Int {
-        val t = positionMs - offsetMs
         var lo = 0
         var hi = synced.size - 1
         var ans = -1
         while (lo <= hi) {
             val mid = (lo + hi) / 2
-            if (synced[mid].timeMs <= t) { ans = mid; lo = mid + 1 } else hi = mid - 1
+            if (timeOf(mid) <= positionMs) { ans = mid; lo = mid + 1 } else hi = mid - 1
         }
         return ans
+    }
+
+    /** Marks line [index] as starting at [positionMs]; drops marks that would now be out of order. */
+    fun withAnchor(index: Int, positionMs: Long): SongLyrics {
+        val at = positionMs - offsetMs
+        val kept = anchors.filter { (i, ms) -> i != index && (if (i < index) ms < at else ms > at) }
+        return copy(anchors = (kept + (index to at)).sortedBy { it.first })
     }
 
     fun toJson(): JSONObject = JSONObject().apply {
         put("source", source); put("id", id); put("trackName", trackName); put("artistName", artistName)
         put("duration", durationSec); put("plain", plain); put("offsetMs", offsetMs)
         put("synced", JSONArray().apply { synced.forEach { put(JSONArray().put(it.timeMs).put(it.text)) } })
+        put("anchors", JSONArray().apply { anchors.forEach { put(JSONArray().put(it.first).put(it.second)) } })
     }
 
     companion object {
@@ -53,6 +78,9 @@ data class SongLyrics(
             offsetMs = o.optLong("offsetMs"),
             synced = o.optJSONArray("synced")?.let { a ->
                 (0 until a.length()).map { i -> a.getJSONArray(i).let { LyricLine(it.getLong(0), it.getString(1)) } }
+            }.orEmpty(),
+            anchors = o.optJSONArray("anchors")?.let { a ->
+                (0 until a.length()).map { i -> a.getJSONArray(i).let { it.getInt(0) to it.getLong(1) } }
             }.orEmpty(),
         )
     }

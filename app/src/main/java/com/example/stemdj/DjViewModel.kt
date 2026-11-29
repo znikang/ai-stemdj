@@ -483,6 +483,23 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
         updateDeck(deck) { it.copy(lyrics = l) }
     }
 
+    /** "This line starts now": pins line [index] to the current position. */
+    fun anchorLyric(deck: Int, index: Int) {
+        val d = _state.value.decks[deck]
+        val key = d.key ?: return
+        val l = d.lyrics?.takeIf { it.hasSync && index in it.synced.indices }?.withAnchor(index, (d.position * 1000).toLong()) ?: return
+        viewModelScope.launch(Dispatchers.IO) { lyricsStore.save(key, l) }
+        updateDeck(deck) { it.copy(lyrics = l) }
+    }
+
+    fun clearLyricAnchors(deck: Int) {
+        val d = _state.value.decks[deck]
+        val key = d.key ?: return
+        val l = d.lyrics?.copy(anchors = emptyList()) ?: return
+        viewModelScope.launch(Dispatchers.IO) { lyricsStore.save(key, l) }
+        updateDeck(deck) { it.copy(lyrics = l) }
+    }
+
     private fun updateDeckIf(deck: Int, key: String, f: (DeckUi) -> DeckUi) {
         updateDeck(deck) { if (it.key == key) f(it) else it }
     }

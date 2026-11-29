@@ -12,6 +12,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.viewModels
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -425,6 +426,7 @@ private fun ExportDialog(index: Int, d: DeckUi, vm: DjViewModel, onDismiss: () -
 }
 
 /** Current + next lyric line, following the deck's position (track time, so tempo and keylock don't matter). */
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 internal fun LyricsBar(i: Int, d: DeckUi, vm: DjViewModel) {
     var open by remember { mutableStateOf(false) }
@@ -454,6 +456,7 @@ internal fun LyricsBar(i: Int, d: DeckUi, vm: DjViewModel) {
     if (open) LyricsDialog(i, d, vm) { open = false }
 }
 
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 private fun LyricsDialog(i: Int, d: DeckUi, vm: DjViewModel, onDismiss: () -> Unit) {
     val scope = androidx.compose.runtime.rememberCoroutineScope()
@@ -510,18 +513,31 @@ private fun LyricsDialog(i: Int, d: DeckUi, vm: DjViewModel, onDismiss: () -> Un
                         val cur = l.lineAt((d.position * 1000).toLong())
                         val listState = androidx.compose.foundation.lazy.rememberLazyListState()
                         androidx.compose.runtime.LaunchedEffect(cur) { if (cur > 2) listState.animateScrollToItem(cur - 2) }
+                        val anchored = l.anchors.map { it.first }.toSet()
                         androidx.compose.foundation.lazy.LazyColumn(Modifier.heightIn(max = 360.dp), state = listState) {
                             items(l.synced.size) { k ->
                                 val line = l.synced[k]
                                 Text(
-                                    line.text.ifBlank { "♪" },
-                                    modifier = Modifier.fillMaxWidth().clickable { if (d.duration > 0) vm.seek(i, ((line.timeMs + l.offsetMs) / 1000f / d.duration).coerceIn(0f, 1f)) }.padding(vertical = 4.dp),
+                                    (if (k in anchored) "◆ " else "") + line.text.ifBlank { "♪" },
+                                    modifier = Modifier.fillMaxWidth()
+                                        .combinedClickable(
+                                            onClick = { if (d.duration > 0) vm.seek(i, (l.timeOf(k) / 1000f / d.duration).coerceIn(0f, 1f)) },
+                                            onLongClick = { vm.anchorLyric(i, k) },
+                                        )
+                                        .padding(vertical = 4.dp),
                                     style = if (k == cur) MaterialTheme.typography.titleMedium else MaterialTheme.typography.bodyMedium,
                                     color = if (k == cur) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
                                 )
                             }
                         }
-                        Text("點一句可以跳到那裡", style = MaterialTheme.typography.bodySmall)
+                        Text("點一句跳到那裡；聽到某句開始唱時「長按」它，就把這句對準到現在（演唱會版等，對幾句就好）。",
+                            style = MaterialTheme.typography.bodySmall)
+                        if (l.anchors.isNotEmpty()) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text("已對準 ${l.anchors.size} 句（◆）", style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                                TextButton(onClick = { vm.clearLyricAnchors(i) }) { Text("清除對準") }
+                            }
+                        }
                     } else {
                         androidx.compose.foundation.lazy.LazyColumn(Modifier.heightIn(max = 400.dp)) {
                             item { Text(l.plain) }
