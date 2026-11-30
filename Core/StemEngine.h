@@ -92,6 +92,12 @@ public:
     // Keylock: tempo changes keep the pitch (time-stretch) instead of varispeed.
     void setKeylock(bool on) { keylock_.store(on); }
     bool keylock() const { return keylock_.load(); }
+    // Key change (karaoke): pitch moves by `semitones` (-12..12) and tempo does
+    // not, through the same time-stretcher as keylock. 0 = off.
+    void setTransposeSemitones(float semitones) {
+        transpose_.store(semitones < -12.f ? -12.f : (semitones > 12.f ? 12.f : semitones));
+    }
+    float transposeSemitones() const { return transpose_.load(); }
     // Scratch (jog wheel touched): while active the deck follows `velocity` in
     // track seconds per second (1 = normal, negative = backwards, 0 = held
     // still), whether or not it is playing. Keylock is bypassed meanwhile.
@@ -178,6 +184,7 @@ private:
     std::atomic<float> rate_{1.0f};
     std::atomic<float> gain_{1.0f};
     std::atomic<bool> keylock_{false};
+    std::atomic<float> transpose_{0.0f};
     std::atomic<bool> scratching_{false};
     std::atomic<float> scratchVel_{0.0f};
     std::atomic<float> bend_{1.0f};
@@ -207,7 +214,8 @@ private:
     std::array<float, kMaxStems> curStemGain_{};
     float curPlay_ = 0.0f;  // ramps 0..1 on play/pause to avoid clicks
     std::unique_ptr<Stretcher> st_;
-    bool stretchOn_ = false;      // keylock path active
+    bool stretchOn_ = false;      // keylock path active (keylock or transpose)
+    float curTranspose_ = 0.0f;   // transpose the stretcher is set to (audio thread)
     bool stretchPrimed_ = false;  // outputSeek done since the last jump
     double stretchAcc_ = 0.0;     // fractional input frames
     bool wasScratching_ = false;

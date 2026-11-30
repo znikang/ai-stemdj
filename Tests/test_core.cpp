@@ -428,6 +428,56 @@ static void testKeylock() {
     CHECK(!d.isPlaying());
 }
 
+static void testTranspose() {
+    std::puts("transpose (key change without tempo change)");
+    const double sr = 48000;
+    StemEngine e(sr);
+    e.setCrossfader(0.0f);
+    e.setMasterGain(1.0f);
+    std::vector<float> L, R;
+    Deck& d = e.deck(0);
+    d.loadTrack(makeSineTrack(44100, 8.0));
+    renderSeconds(e, sr, 0.02, L, R);
+    d.setStemSolo(kOther, true);  // 440 Hz only
+    d.setPlaying(true);
+
+    // +2 semitones, keylock off: 440 Hz -> 493.9 Hz, time at 1x.
+    d.setTransposeSemitones(2.0f);
+    d.seekSeconds(1.0);
+    renderSeconds(e, sr, 1.0, L, R);
+    const size_t settle = static_cast<size_t>(sr * 0.3);
+    const double up = 440.0 * std::pow(2.0, 2.0 / 12.0);
+    std::printf("  +2: %.1f Hz amp %.3f, 440 Hz amp %.3f, pos %.3f\n", up, toneAmp(L, up, sr, settle),
+                toneAmp(L, 440, sr, settle), d.positionSeconds());
+    CHECK(toneAmp(L, up, sr, settle) > 0.2);
+    CHECK(toneAmp(L, 440, sr, settle) < 0.03);
+    CHECK(std::fabs(d.positionSeconds() - 2.0) < 0.03);
+
+    // -3 semitones while playing, plus 1.1x tempo (keylock on): pitch -3, time 1.1x.
+    d.setTransposeSemitones(-3.0f);
+    d.setKeylock(true);
+    d.setRate(1.1f);
+    d.seekSeconds(3.0);
+    renderSeconds(e, sr, 1.0, L, R);
+    const double down = 440.0 * std::pow(2.0, -3.0 / 12.0);
+    std::printf("  -3 at 1.1x: %.1f Hz amp %.3f, 440 Hz amp %.3f, pos %.3f\n", down, toneAmp(L, down, sr, settle),
+                toneAmp(L, 440, sr, settle), d.positionSeconds());
+    // Pitching down with the cheaper preset spreads a little energy: dominant, not exact.
+    CHECK(toneAmp(L, down, sr, settle) > 0.15);
+    CHECK(toneAmp(L, 440, sr, settle) < 0.03);
+    CHECK(std::fabs(d.positionSeconds() - 4.1) < 0.03);
+    for (float v : L) CHECK(std::isfinite(v));
+
+    // Back to 0 with keylock off: plain playback again, same place.
+    d.setKeylock(false);
+    d.setRate(1.0f);
+    d.setTransposeSemitones(0.0f);
+    const double before = d.positionSeconds();
+    renderSeconds(e, sr, 0.5, L, R);
+    CHECK(toneAmp(L, 440, sr, static_cast<size_t>(sr * 0.1)) > 0.2);
+    CHECK(std::fabs(d.positionSeconds() - (before + 0.5)) < 0.03);
+}
+
 static void testScratch() {
     std::puts("scratch + pitch bend");
     const double sr = 48000;
@@ -792,6 +842,7 @@ int main() {
     testEngineBasics();
     testNoClicks();
     testKeylock();
+    testTranspose();
     testScratch();
     testChunkedSeparation();
     testResampler();

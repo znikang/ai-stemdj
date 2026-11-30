@@ -254,7 +254,8 @@ void Deck::render(float* outL, float* outR, int frames) {
 
     // 2. Keylock switched (scratching bypasses it): continue from what is audible now, re-prime.
     const bool scratching = scratching_.load(std::memory_order_relaxed);
-    const bool wantStretch = keylock_.load(std::memory_order_relaxed) && !scratching;
+    const bool wantStretch = (keylock_.load(std::memory_order_relaxed) ||
+                              transpose_.load(std::memory_order_relaxed) != 0.0f) && !scratching;
     if (wantStretch != stretchOn_) {
         readPos_ = heardPos();
         stretchOn_ = wantStretch;
@@ -436,9 +437,13 @@ void Deck::renderKeylock(float* outL, float* outR, int frames, const float* targ
     Stretcher& st = *st_;
     const double last = static_cast<double>(tr.length - 1);
     const double rate = effectiveRate();
-    if (st.trackRate != tr.sampleRate) {  // only a non-44.1 kHz track needs transposing
+    const float semis = transpose_.load(std::memory_order_relaxed);
+    if (st.trackRate != tr.sampleRate || curTranspose_ != semis) {
+        // A non-44.1 kHz track needs transposing back to its own pitch; a key
+        // change (transpose_) comes on top.
         st.trackRate = tr.sampleRate;
-        st.s.setTransposeFactor(static_cast<float>(tr.sampleRate / Stretcher::kRate));
+        curTranspose_ = semis;
+        st.s.setTransposeFactor(static_cast<float>(tr.sampleRate / Stretcher::kRate * std::pow(2.0, semis / 12.0)));
     }
     // track frames consumed per stretched frame; stretched frames per output frame
     const double inPerFrame = rate * tr.sampleRate / Stretcher::kRate;
