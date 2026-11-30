@@ -267,10 +267,10 @@ internal fun ToggleBox(label: String, on: Boolean, modifier: Modifier, accent: C
 }
 
 /** LOOP sizes in beats and how they are shown (4 beats = 1 bar). */
-private val LOOP_SIZES = listOf(1 to "1拍", 2 to "½", 4 to "1", 8 to "2", 16 to "4", 32 to "8")
+private val LOOP_SIZES = listOf(1 to "1拍", 2 to "½", 4 to "1", 8 to "2", 16 to "4", 32 to "8", 64 to "16")
 
 /**
- * LOOP: loops 1 beat … 8 bars from the beat nearest the playhead, on the beat
+ * LOOP: loops 1 beat … 16 bars from the beat nearest the playhead, on the beat
  * grid. Another size resizes it; the lit one again (or ✕) exits.
  */
 @Composable
