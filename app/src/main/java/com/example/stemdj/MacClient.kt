@@ -33,7 +33,8 @@ data class MacJob(val key: String, val title: String, val stage: String, val pro
 
 /**
  * Talks to the Mac app (see ai-stemdj-mac RemoteServer.swift): discovery,
- * pairing, upload -> wait -> download of the six BS-RoFormer SW stems.
+ * pairing, upload -> wait -> download of the six BS-RoFormer SW stems (MP3, or
+ * WAV from an older Mac).
  * Blocking network calls: call the suspend functions from Dispatchers.IO.
  */
 class MacClient(private val context: Context) {
@@ -216,16 +217,28 @@ class MacClient(private val context: Context) {
         request(mac, "POST", "/songs/$id/separate", ByteArray(0), "application/json")
     }
 
+    /**
+     * The stems as MP3 (320 kbps, a tenth of the WAVs) when the Mac's StemDJ can
+     * make them (<name>.mp3), else WAV (<name>.wav) from an older one.
+     */
     private fun downloadStems(mac: MacService, id: String, stems: List<String>, outDir: File, onStage: (String, Float) -> Unit) {
         outDir.mkdirs()
+        var ext = "mp3"
         stems.forEachIndexed { i, name ->
-            onStage("下載分軌", i.toFloat() / stems.size)
-            val tmp = File(outDir, "$name.wav.part")
-            val conn = open(mac, "GET", "/jobs/$id/stems/$name")
+            onStage(if (i == 0) "下載分軌（Mac 轉 MP3）" else "下載分軌", i.toFloat() / stems.size)
+            var conn = open(mac, "GET", "/jobs/$id/stems/$name.$ext").apply { readTimeout = 180_000 }
+            if (i == 0 && conn.responseCode == 404) {
+                conn.disconnect()
+                ext = "wav"
+                conn = open(mac, "GET", "/jobs/$id/stems/$name")
+            }
             if (conn.responseCode != 200) throw IOException("下載 $name 失敗（HTTP ${conn.responseCode}）")
+            val tmp = File(outDir, "$name.$ext.part")
             conn.inputStream.use { input -> tmp.outputStream().use { input.copyTo(it, 256 * 1024) } }
             conn.disconnect()
-            if (!tmp.renameTo(File(outDir, "$name.wav"))) throw IOException("存不了 $name")
+            File(outDir, "$name.mp3").delete()
+            File(outDir, "$name.wav").delete()
+            if (!tmp.renameTo(File(outDir, "$name.$ext"))) throw IOException("存不了 $name")
         }
         File(outDir, "mac_id").writeText(id)  // to ask for the lyrics later
         onStage("完成", 1f)

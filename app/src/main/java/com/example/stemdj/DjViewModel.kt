@@ -451,6 +451,7 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
                 val key = repo.keyFor(uri)
                 val title = repo.displayName(uri)
                 runCatching { repo.saveMeta(key, title, uri) }
+                runCatching { repo.keepSource(uri, key, title) }  // kept as picked (compressed): plays before the stems
                 updateDeck(deck) { it.copy(title = title, key = key) }
                 fetchLyrics(deck, key, uri, title)
                 if (repo.isSeparated(key, engine)) {
@@ -514,21 +515,22 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Decodes the original file (cached as mix.wav) and puts it on the deck as one track. */
+    /** Decodes the original (the kept source.<ext>) and puts it on the deck as one track. */
     private suspend fun loadMix(deck: Int, key: String, uri: Uri) {
-        val mix = java.io.File(repo.songDir(key), "mix.wav")
-        if (!mix.exists() || mix.length() < 1024) {
-            updateDeckIf(deck, key) { it.copy(status = DeckStatus.Loading, stage = "讀取原曲") }
-            val tmp = java.io.File(mix.path + ".part")
-            AudioDecoder.decodeToWav(getApplication(), uri, tmp) { p ->
-                updateDeckIf(deck, key) { it.copy(stage = "讀取原曲 ${(p * 100).toInt()}%") }
-            }
-            tmp.renameTo(mix)
+        updateDeckIf(deck, key) { it.copy(status = DeckStatus.Loading, stage = "讀取原曲") }
+        val wav = try {
+            repo.originalWav(key, uri) { p -> updateDeckIf(deck, key) { it.copy(stage = "讀取原曲 ${(p * 100).toInt()}%") } }
+        } catch (e: Exception) {
+            updateDeckIf(deck, key) { it.copy(status = DeckStatus.Error, error = e.message ?: "讀不了原曲") }
+            return
+        } ?: run {
+            updateDeckIf(deck, key) { it.copy(status = DeckStatus.Error, error = "找不到原曲") }
+            return
         }
-        val err = NativeBridge.loadStems(h, deck, arrayOf(mix.path))
-        if (_state.value.decks[deck].key != key) return
-        if (err != null) {
-            updateDeckIf(deck, key) { it.copy(status = DeckStatus.Error, error = err) }
+        val err = NativeBridge.loadStems(h, deck, arrayOf(wav.file.path))
+        if (_state.value.decks[deck].key != key || err != null) {
+            wav.done()
+            if (err != null) updateDeckIf(deck, key) { it.copy(status = DeckStatus.Error, error = err) }
             return
         }
         for (s in 0 until 6) {
@@ -542,8 +544,8 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
                 muted = List(6) { false }, solo = List(6) { false }, tempo = 1f, sync = false,
                 beats = emptyList(), trackBpm = 0f, bpm = 0f)
         }
-        // Beats from the full mix meanwhile (SYNC works before the stems exist).
-        loadBeats(deck, key, deck.let { _state.value.decks[it].engine ?: Engine.ONNX }, mix, "beats_mix.json")
+        // Beats from the full mix meanwhile (SYNC works before the stems exist); then the WAV goes.
+        loadBeats(deck, key, _state.value.decks[deck].engine ?: Engine.ONNX, mix = true, wav = wav)
     }
 
     /** Separates the song on this deck (it keeps playing the original meanwhile). */
@@ -588,6 +590,26 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
 
     val mac = MacClient(app)
     init { mac.startDiscovery() }
+
+    init {
+        // Songs from before compressed storage (WAV stems, mix.wav): MP3, one by one in the background.
+        viewModelScope.launch(Dispatchers.IO) {
+            repo.cleanCache()
+            kotlinx.coroutines.delay(20_000)
+            var n = 0
+            for (key in repo.keysWithWavs()) {
+                val busy = macRuns.containsKey(key) || SeparationStatus.states.value.any { (k, v) ->
+                    v is SepState.Running && k.startsWith("$key/")
+                }
+                if (busy) continue
+                runCatching { repo.compress(key) }.onSuccess { n++ }
+            }
+            if (n > 0) {
+                refreshLibrary()
+                messages.tryEmit("已把 $n 首歌改存成 MP3（省空間）")
+            }
+        }
+    }
 
     init {
         // Notification / lock screen / headset play-pause: the deck you hear.
@@ -642,6 +664,7 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 mac.download(s.id, repo.stemDir(key, Engine.MAC)) { stage, p -> setMacJob(MacJob(key, title, stage, p)) }
+                runCatching { repo.compress(key) }  // only an older Mac sends WAVs
                 repo.saveMeta(key, title, null)
                 setMacJob(MacJob(key, title, "已下載到手機曲庫", 1f, done = true))
                 _onPhone.value = repo.macIds()
@@ -705,6 +728,7 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
                         else it.copy(status = DeckStatus.Separating, stage = stage, progress = p)
                     }
                 }
+                runCatching { repo.compress(key) }  // only an older Mac sends WAVs
                 pollMacLyrics(key, macId)
                 setMacJob(MacJob(key, title, "完成，已加入曲庫", 1f, done = true))
                 val secs = (System.nanoTime() - t0) / 1e9f
@@ -842,18 +866,23 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
         val key = d.key ?: return
         if (d.lyricsTiming) return
         val engine = d.engine
-        val stems = if (!d.mixOnly && engine != null) repo.stemFiles(key, engine) else emptyList()
-        val wav = stems.getOrNull(3)?.takeIf { it.exists() } ?: java.io.File(repo.songDir(key), "mix.wav").takeIf { it.exists() } ?: return
+        val vocals = if (!d.mixOnly && engine != null) repo.stemFiles(key, engine).getOrNull(3)?.takeIf { it.exists() } else null
+        if (vocals == null && repo.sourceFile(key) == null && d.uri == null &&
+            !java.io.File(repo.songDir(key), "mix.wav").exists()) return
         val current = d.lyrics
         val tags = d.tags ?: SongTags(d.title.substringBeforeLast('.'), "", "", d.duration.toDouble())
         forDecksWith(key) { it.copy(lyricsTiming = true, lyricsStatus = "手機對歌詞時間中…") }
         viewModelScope.launch(Dispatchers.IO) {
+            var wav: StemRepository.Wav? = null
             val result = try {
-                phoneLyrics.make(wav, current, tags) { s -> forDecksWith(key) { it.copy(lyricsStatus = s) } }
+                // The vocals (or the original) as a WAV for whisper.cpp: decoded for this, deleted after.
+                wav = if (vocals != null) repo.asWavs(listOf(vocals)).first() else repo.originalWav(key, d.uri)
+                phoneLyrics.make(wav!!.file, current, tags) { s -> forDecksWith(key) { it.copy(lyricsStatus = s) } }
             } catch (e: Exception) {
                 forDecksWith(key) { it.copy(lyricsStatus = "對時間失敗：${e.message ?: "錯誤"}") }
                 null
             } finally {
+                wav?.done()
                 phoneLyrics.release()  // give the ~1 GB back
             }
             if (result != null) {
@@ -931,35 +960,42 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
         updateDeck(deck) { if (it.key == key) f(it) else it }
     }
 
-    /** Beat grid from the drums stem (cached as beats.json next to the stems). */
-    private fun loadBeats(deck: Int, key: String, engine: Engine, source: java.io.File? = null, cacheName: String = "beats.json") {
+    /**
+     * Beat grid from the drums stem (beats.json next to the stems), or of the
+     * original ([mix]: beats_mix.json). Worked out from [wav] when not cached;
+     * [wav] is done with afterwards (deleted if it was decoded for the load).
+     */
+    private fun loadBeats(deck: Int, key: String, engine: Engine, mix: Boolean, wav: StemRepository.Wav?) {
         viewModelScope.launch(Dispatchers.IO) {
-            val dir = if (source != null) source.parentFile!! else repo.stemDir(key, engine)
-            val cache = java.io.File(dir, cacheName)
+            val cache = if (mix) java.io.File(repo.songDir(key), "beats_mix.json") else java.io.File(repo.stemDir(key, engine), "beats.json")
             var downbeat = 0
             var bpm = 0f
             var beats: DoubleArray? = null
-            runCatching {
-                val o = org.json.JSONObject(cache.readText())
-                val a = o.getJSONArray("beats")
-                beats = DoubleArray(a.length()) { a.getDouble(it) }
-                downbeat = o.optInt("downbeat")
-                bpm = o.optDouble("bpm").toFloat()
-            }
-            if (beats == null) {
-                val drums = source ?: repo.stemFiles(key, engine).firstOrNull() ?: return@launch
-                val r = NativeBridge.analyzeBeats(drums.path) ?: return@launch
-                downbeat = r[0].toInt()
-                bpm = r[1].toFloat()
-                beats = r.copyOfRange(2, r.size)
+            try {
                 runCatching {
-                    cache.writeText(org.json.JSONObject().put("downbeat", downbeat).put("bpm", bpm.toDouble())
-                        .put("beats", org.json.JSONArray(beats!!.map { Math.round(it * 10000) / 10000.0 })).toString())
+                    val o = org.json.JSONObject(cache.readText())
+                    val a = o.getJSONArray("beats")
+                    beats = DoubleArray(a.length()) { a.getDouble(it) }
+                    downbeat = o.optInt("downbeat")
+                    bpm = o.optDouble("bpm").toFloat()
                 }
+                if (beats == null) {
+                    val drums = wav?.file ?: return@launch
+                    val r = NativeBridge.analyzeBeats(drums.path) ?: return@launch
+                    downbeat = r[0].toInt()
+                    bpm = r[1].toFloat()
+                    beats = r.copyOfRange(2, r.size)
+                    runCatching {
+                        cache.writeText(org.json.JSONObject().put("downbeat", downbeat).put("bpm", bpm.toDouble())
+                            .put("beats", org.json.JSONArray(beats!!.map { Math.round(it * 10000) / 10000.0 })).toString())
+                    }
+                }
+            } finally {
+                wav?.done()
             }
             val b = beats ?: return@launch
             val now = _state.value.decks[deck]
-            if (now.key != key || now.engine != engine || now.mixOnly != (source != null)) return@launch
+            if (now.key != key || now.engine != engine || now.mixOnly != mix) return@launch
             NativeBridge.setBeatGrid(h, deck, b, downbeat)
             updateDeck(deck) { it.copy(beats = b.toList(), downbeat = downbeat, trackBpm = bpm) }
         }
@@ -989,16 +1025,24 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
         if (resumeAt == null) updateDeck(deck) { it.copy(status = DeckStatus.Loading, stage = "載入 stems", sepSeconds = sepSeconds) }
         else updateDeck(deck) { it.copy(stage = "切換到分軌…", sepSeconds = sepSeconds) }
         viewModelScope.launch(Dispatchers.IO) {
-            val paths = repo.stemFiles(key, engine).map { it.path }.toTypedArray()
             val app = getApplication<StemDJApp>()
+            // Stems are kept as MP3: decoded (all at once, a second or two) for the load, then deleted.
+            val wavs = try {
+                repo.asWavs(repo.stemFiles(key, engine))
+            } catch (e: Exception) {
+                updateDeck(deck) { it.copy(status = DeckStatus.Error, error = e.message ?: "解碼分軌失敗") }
+                return@launch
+            }
             CrashReporter.breadcrumb(app, "載入 stems 到 Deck ${'A' + deck}")
             val err = try {
-                NativeBridge.loadStems(h, deck, paths)
+                NativeBridge.loadStems(h, deck, wavs.map { it.file.path }.toTypedArray())
             } finally {
                 CrashReporter.clearBreadcrumb(app)
+                wavs.drop(1).forEach { it.done() }  // the drums wait for the beat grid
             }
+            val drums = wavs.first()
             val now = _state.value.decks[deck]
-            if (now.key != key || now.engine != engine) return@launch // user picked another song meanwhile
+            if (now.key != key || now.engine != engine) { drums.done(); return@launch } // user picked another song meanwhile
             if (err == null) {
                 for (s in 0 until 6) {
                     NativeBridge.setStemMute(h, deck, s, false)
@@ -1018,12 +1062,13 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
                         sync = false, beats = emptyList(), trackBpm = 0f, bpm = 0f,
                         mixOnly = false, stemsReady = false, sepRunning = false, stage = "")
                 }
-                loadBeats(deck, key, engine)
+                loadBeats(deck, key, engine, mix = false, wav = drums)
                 // Fresh separation on the phone: time the lyrics to the vocals.
                 val now2 = _state.value.decks[deck]
                 if (sepSeconds != null && !engine.isMac && Settings.autoLyrics(getApplication()) &&
                     now2.lyrics?.hasWords != true) timeLyrics(deck)
             } else {
+                drums.done()
                 updateDeck(deck) { it.copy(status = DeckStatus.Error, error = err) }
             }
         }
@@ -1091,8 +1136,10 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
         _exporting.value = true
         viewModelScope.launch(Dispatchers.IO) {
             val app = getApplication<StemDJApp>()
-            val files = repo.stemFiles(key, engine)
+            var wavs: List<StemRepository.Wav> = emptyList()
             val msg = try {
+                wavs = repo.asWavs(repo.stemFiles(key, engine))  // the exporter reads WAVs
+                val files = wavs.map { it.file }
                 val mp3 = Settings.exportMp3(app)
                 val where = if (mix) StemExporter.exportMix(app, files, d.title, d.muted, d.solo, mp3)
                             else StemExporter.exportStems(app, files, d.title, which, mp3)
@@ -1100,6 +1147,7 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
             } catch (e: Exception) {
                 "匯出失敗：${e.message ?: e.javaClass.simpleName}"
             } finally {
+                wavs.forEach { it.done() }
                 _exporting.value = false
             }
             messages.tryEmit(msg)

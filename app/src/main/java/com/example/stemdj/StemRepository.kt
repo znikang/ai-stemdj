@@ -6,12 +6,20 @@ import android.provider.OpenableColumns
 import java.io.File
 import java.io.FileNotFoundException
 import java.security.MessageDigest
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import org.json.JSONObject
 
 /**
- * Where things live on disk:
- *   files/models/<model>.bin          model copied out of the APK once
- *   files/stems/<key>/{drums,bass,other,vocals}.wav   separation cache
+ * Where things live on disk (compressed only):
+ *   files/models/<model>.bin                       model copied out of the APK once
+ *   files/stems/<key>/source.<ext>                 the picked file, as it was (plays before the stems exist)
+ *   files/stems/<key>/<engine>/<stem>.mp3          stems: as the Mac sends them, or encoded here (256 kbps)
+ * WAVs exist only for a moment: decoded into cache/wav to be read ([asWavs],
+ * [originalWav]), or a separation's output until [compress]. Older versions'
+ * WAV stems and mix.wav are still read, and compressed at start.
  *
  * <key> is a hash of the file's first 256 KB + its size, so the same song
  * picked again (even from another folder) is not separated twice.
@@ -88,11 +96,109 @@ class StemRepository(private val context: Context) {
     /** Stems are cached per engine so both can be compared on the same song. */
     fun stemDir(key: String, engine: Engine) = File(File(stemsRoot, key), engine.dirName)
 
+    /** The stems of a separation: MP3, or a WAV (older versions / not compressed yet). */
     fun stemFiles(key: String, engine: Engine): List<File> =
-        STEM_NAMES.take(engine.stems).map { File(stemDir(key, engine), "$it.wav") }
+        STEM_NAMES.take(engine.stems).map { name ->
+            val mp3 = File(stemDir(key, engine), "$name.mp3")
+            val wav = File(stemDir(key, engine), "$name.wav")
+            if (!mp3.isFile && wav.isFile) wav else mp3
+        }
 
     fun isSeparated(key: String, engine: Engine) =
         stemFiles(key, engine).all { it.isFile && it.length() > 44 }
+
+    // ------------------------------------------------------------ compressed storage
+
+    /** A file to read as a WAV now; [done] deletes it if it was decoded just for this. */
+    class Wav(val file: File, private val temp: Boolean) {
+        fun done() { if (temp) file.delete() }
+    }
+
+    private fun tempWav(tag: String) =
+        File(File(context.cacheDir, "wav").apply { mkdirs() }, "$tag-${System.nanoTime()}.wav")
+
+    private fun decode(uri: Uri, tag: String, onProgress: (Float) -> Unit = {}): Wav {
+        val out = tempWav(tag)
+        try {
+            AudioDecoder.decodeToWav(context, uri, out, onProgress = onProgress)
+        } catch (e: Exception) {
+            out.delete()
+            throw e
+        }
+        return Wav(out, temp = true)
+    }
+
+    /** [files] as WAVs: WAVs as they are, MP3s decoded into the cache, all at once. Blocking. */
+    suspend fun asWavs(files: List<File>): List<Wav> = coroutineScope {
+        val jobs = files.mapIndexed { i, f ->
+            async(Dispatchers.Default) {
+                runCatching { if (f.name.endsWith(".wav")) Wav(f, false) else decode(Uri.fromFile(f), "stem$i") }
+            }
+        }
+        val results = jobs.awaitAll()
+        results.firstOrNull { it.isFailure }?.let { failed ->
+            results.forEach { r -> r.getOrNull()?.done() }
+            throw failed.exceptionOrNull()!!
+        }
+        results.map { it.getOrThrow() }
+    }
+
+    /** The picked file kept with the song (source.<ext>), if any. */
+    fun sourceFile(key: String): File? =
+        songDir(key).listFiles { f -> f.isFile && f.name.startsWith("source.") && !f.name.endsWith(".part") }?.firstOrNull()
+
+    /** Keeps a copy of the picked file (once): it plays before the stems exist. Blocking. */
+    fun keepSource(uri: Uri, key: String, name: String) {
+        if (sourceFile(key) != null) return
+        val ext = name.substringAfterLast('.', "").lowercase().takeIf { it.matches(Regex("[a-z0-9]{2,5}")) } ?: "mp3"
+        val part = File(songDir(key), "source.$ext.part")
+        (context.contentResolver.openInputStream(uri) ?: return).use { input -> part.outputStream().use { input.copyTo(it, 256 * 1024) } }
+        if (!part.renameTo(File(songDir(key), "source.$ext"))) part.delete()
+    }
+
+    /** The original as a WAV: an older mix.wav, else the kept source (or [uri]) decoded. Blocking. */
+    fun originalWav(key: String, uri: Uri?, onProgress: (Float) -> Unit = {}): Wav? {
+        File(songDir(key), "mix.wav").takeIf { it.length() > 1024 }?.let { return Wav(it, false) }
+        val from = sourceFile(key)?.let(Uri::fromFile) ?: uri ?: return null
+        return decode(from, "mix", onProgress)
+    }
+
+    /**
+     * Every WAV of a song encoded to MP3 and deleted: the stems of each engine,
+     * and an older mix.wav (dropped when the song has its source or stems, else kept as
+     * source.mp3). Blocking, seconds per file.
+     */
+    fun compress(key: String) {
+        for (engine in Engine.entries) {
+            for (name in STEM_NAMES.reversed()) {
+                val wav = File(stemDir(key, engine), "$name.wav")
+                if (wav.length() <= 44) continue
+                val mp3 = File(stemDir(key, engine), "$name.mp3")
+                if (!mp3.isFile) NativeBridge.mp3EncodeFile(wav.path, mp3.path, KBPS)?.let { error(it) }
+                wav.delete()
+            }
+        }
+        val mix = File(songDir(key), "mix.wav")
+        if (mix.exists()) {
+            if (sourceFile(key) != null || Engine.entries.any { isSeparated(key, it) }) mix.delete()
+            else {
+                NativeBridge.mp3EncodeFile(mix.path, File(songDir(key), "source.mp3").path, KBPS)?.let { error(it) }
+                mix.delete()
+            }
+        }
+    }
+
+    /** Songs that still have WAVs (older versions, or an interrupted compression). */
+    fun keysWithWavs(): List<String> =
+        (stemsRoot.listFiles()?.filter { it.isDirectory } ?: emptyList())
+            .filter { d -> d.walkTopDown().maxDepth(2).any { it.isFile && it.name.endsWith(".wav") } }
+            .map { it.name }
+
+    /** WAVs decoded for reading and left behind (a crash): gone after an hour. */
+    fun cleanCache() {
+        val old = System.currentTimeMillis() - 3_600_000
+        File(context.cacheDir, "wav").listFiles()?.forEach { if (it.lastModified() < old) it.delete() }
+    }
 
     /**
      * Copies the engine's model out of assets on first use. Blocking.
@@ -137,6 +243,8 @@ class StemRepository(private val context: Context) {
         fun statusKey(key: String, engine: Engine) = "$key/${engine.dirName}"
 
         val STEM_NAMES = listOf("drums", "bass", "other", "vocals", "guitar", "piano")
+        /** Stems encoded on the phone (the Mac sends 320 kbps). */
+        const val KBPS = 256
         private const val HASH_PREFIX_BYTES = 256L * 1024
     }
 }

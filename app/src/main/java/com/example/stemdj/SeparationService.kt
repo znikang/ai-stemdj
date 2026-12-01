@@ -156,7 +156,9 @@ class SeparationService : Service() {
                 else -> "分軌中 · CPU（NPU 無法使用）"
             }
 
-            AudioDecoder.decodeToWav(this, job.uri, inputWav, { cancelRequested.get() }) { p ->
+            // The kept copy of the picked file if there is one (the picked Uri may be gone).
+            val input = repo.sourceFile(job.songKey)?.let(android.net.Uri::fromFile) ?: job.uri
+            AudioDecoder.decodeToWav(this, input, inputWav, { cancelRequested.get() }) { p ->
                 report("解碼", 0.05f * p)
             }
             if (cancelRequested.get()) throw CancellationException()
@@ -166,7 +168,13 @@ class SeparationService : Service() {
                 report(separatingLabel, 0.05f + 0.95f * p)
             })
             when (err) {
-                null -> SeparationStatus.set(job.key, SepState.Done((SystemClock.elapsedRealtime() - t0) / 1000f, engineInfo))
+                null -> {
+                    // Kept as MP3: the stems just written are encoded and the WAVs deleted — before it
+                    // counts as done, so nothing reads a WAV that is about to go.
+                    report("壓縮存檔", 1f)
+                    runCatching { repo.compress(job.songKey) }
+                    SeparationStatus.set(job.key, SepState.Done((SystemClock.elapsedRealtime() - t0) / 1000f, engineInfo))
+                }
                 "cancelled" -> SeparationStatus.set(job.key, SepState.Failed("已取消"))
                 else -> SeparationStatus.set(job.key, SepState.Failed(err))
             }
