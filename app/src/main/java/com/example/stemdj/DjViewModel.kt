@@ -860,7 +860,7 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
 
     // Whisper in its own process: leaving the screen ends it (WhisperProcess.kill), the decks play on.
     private val phoneLyrics by lazy {
-        PhoneLyrics(getApplication()) { wav, lang, model -> WhisperProcess.transcribe(getApplication(), wav, lang, model) }
+        PhoneLyrics(getApplication(), remote = { wav, lang, model -> WhisperProcess.transcribe(getApplication(), wav, lang, model) })
     }
 
     /** Word timing from this recording: Whisper (whisper.cpp) on the vocals stem, or the original. */
