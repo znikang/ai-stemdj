@@ -21,7 +21,25 @@ class PhoneLyrics(
     private val context: Context,
     /** Runs Whisper elsewhere (StemDJ: its own process, see WhisperProcess) -> its JSON; null = here. */
     private val remote: ((wav: File, language: String?, model: File) -> String)? = null,
+    /** Another recognizer instead of the built-in Whisper (the karaoke app's model choice). */
+    private val asr: Asr? = null,
 ) {
+    /** A speech recognizer giving Whisper's JSON (see whisper_jni.cpp). */
+    interface Asr {
+        val label: String
+        val sizeMb: Int
+        val ready: Boolean
+        fun download(onProgress: (Float) -> Unit)
+        fun transcribe(wav: File, language: String?): String
+        fun release()
+    }
+
+    /** How much of the lyrics the last make() matched to what was heard (0..1), and the seconds it listened. */
+    var lastMatched = 0.0
+        private set
+    var lastListenSeconds = 0.0
+        private set
+
     private val dir = File(context.filesDir, "whisper").apply { mkdirs() }
     val modelFile = File(dir, MODEL)
     private var ctx = 0L
@@ -62,7 +80,7 @@ class PhoneLyrics(
 
     /** Whisper on a WAV (the vocals stem, or the mix). Blocking: background thread. */
     fun transcribe(wav: File, language: String?): List<HeardSegment> = synchronized(lock) {
-        val json = remote?.invoke(wav, language, modelFile) ?: run {
+        val json = asr?.transcribe(wav, language) ?: remote?.invoke(wav, language, modelFile) ?: run {
             if (ctx == 0L) {
                 ctx = NativeBridge.whisperInit(modelFile.path)
                 if (ctx == 0L) throw IOException("Whisper 模型載入失敗")
@@ -98,6 +116,7 @@ class PhoneLyrics(
 
     /** Frees the model (~1 GB). */
     fun release() = synchronized(lock) {
+        asr?.release()
         if (ctx != 0L) NativeBridge.whisperFree(ctx)
         ctx = 0L
     }
@@ -107,7 +126,14 @@ class PhoneLyrics(
      * song (kept and just timed); `tags`: for finding them otherwise.
      */
     fun make(wav: File, current: SongLyrics?, tags: SongTags, status: (String) -> Unit): SongLyrics? {
-        if (!modelReady) {
+        lastMatched = 0.0
+        lastListenSeconds = 0.0
+        if (asr != null) {
+            if (!asr.ready) {
+                status("第一次使用：下載 ${asr.label} 模型（約 ${asr.sizeMb} MB）")
+                asr.download { p -> status("下載 ${asr.label} 模型 ${(p * 100).toInt()}%") }
+            }
+        } else if (!modelReady) {
             status("第一次使用：下載 Whisper 模型（約 550 MB）")
             downloadModel { p -> status("下載 Whisper 模型 ${(p * 100).toInt()}%") }
         }
@@ -124,8 +150,10 @@ class PhoneLyrics(
             lines = if (parsed.isNotEmpty()) parsed.map { it.text } else hit?.plain?.lines()?.map { it.trim() }?.filter { it.isNotEmpty() }.orEmpty()
             times = if (parsed.isNotEmpty()) parsed.map { it.timeMs } else null
         }
-        status("Whisper 聽寫人聲中（手機 CPU，約 1–2 分鐘）…")
+        status("${asr?.label ?: "Whisper"} 聽寫人聲中…")
+        val t0 = android.os.SystemClock.elapsedRealtime()
         val heard = transcribe(wav, LyricsAligner.language(lines.joinToString(" ")))
+        lastListenSeconds = (android.os.SystemClock.elapsedRealtime() - t0) / 1000.0
         val heardText = heard.joinToString(" ") { it.text }
         // Lyrics whose words were never sung: wrong song. Try heard lines on Genius.
         if (heard.isNotEmpty() && (lines.isEmpty() || LyricsAligner.similarity(lines.joinToString(" "), heardText) < 0.2)) {
@@ -141,6 +169,7 @@ class PhoneLyrics(
         val artist = hit?.artistName ?: current?.artistName ?: tags.artist
         if (lines.isNotEmpty() && heard.isNotEmpty()) {
             val r = LyricsAligner.align(lines, times, heard.flatMap { it.words })
+            lastMatched = r.matched
             if (r.matched >= 0.3) return build("手機對齊", name, artist, r.lines)
         }
         if (current != null) return null  // keep what the user has
