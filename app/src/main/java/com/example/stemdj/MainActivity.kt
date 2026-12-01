@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.addCallback
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.viewModels
@@ -69,6 +70,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // 返回 on the decks: go to the background like 主畫面 does, instead of closing the
+        // screen while the audio (which lives in the app, not the screen) keeps playing.
+        // Registered before the UI, so dialogs / sheets still close first on 返回.
+        onBackPressedDispatcher.addCallback(this) { moveTaskToBack(true) }
         val crashReport = CrashReporter.pendingReport(this)?.let { report ->
             // Don't keep crashing: if the NPU was in use, fall back to the CPU engine.
             val e = Settings.engine(this)
