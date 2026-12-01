@@ -112,7 +112,9 @@ class MacClient(private val context: Context) {
         val mac = pairedAddress() ?: throw IOException("還沒有配對 Mac（到「Mac」分頁配對）")
         // 1. upload
         onStage("上傳到 ${mac.name}", 0f)
-        val size = context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)
+        // The Mac reads Content-Length (no chunked uploads): the size must be known.
+        val size = if (uri.scheme == "file") File(uri.path ?: "").length().takeIf { it > 0 } ?: -1L
+        else context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)
             ?.use { c -> if (c.moveToFirst()) c.getLong(0) else -1L } ?: -1L
         val c = open(mac, "POST", "/jobs?name=" + URLEncoder.encode(title, "UTF-8"))
         c.doOutput = true
