@@ -294,7 +294,7 @@ private fun MacLibrary(state: DjUiState, vm: DjViewModel, online: Boolean) {
 @Composable
 fun SettingsTab(state: DjUiState, vm: DjViewModel) {
     val context = LocalContext.current
-    var mp3 by remember { mutableStateOf(Settings.exportMp3(context)) }
+    var exportFormat by remember { mutableStateOf(Settings.exportFormat(context)) }
     Column(Modifier.fillMaxSize().padding(12.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text("設定", style = MaterialTheme.typography.headlineSmall)
         EngineSelector(state, vm)
@@ -322,8 +322,10 @@ fun SettingsTab(state: DjUiState, vm: DjViewModel) {
                 androidx.compose.material3.HorizontalDivider()
                 Text("匯出格式", style = MaterialTheme.typography.titleSmall)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(selected = mp3, onClick = { mp3 = true; Settings.setExportMp3(context, true) }, label = { Text("MP3 320k") })
-                    FilterChip(selected = !mp3, onClick = { mp3 = false; Settings.setExportMp3(context, false) }, label = { Text("WAV 無損") })
+                    for (f in ExportFormat.entries) {
+                        FilterChip(selected = exportFormat == f, onClick = { exportFormat = f; Settings.setExportFormat(context, f) },
+                            label = { Text(f.label) })
+                    }
                 }
                 Text("存到：音樂 / StemDJ / 歌名", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }

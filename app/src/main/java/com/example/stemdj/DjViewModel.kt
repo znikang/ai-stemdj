@@ -1140,9 +1140,9 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
             val msg = try {
                 wavs = repo.asWavs(repo.stemFiles(key, engine))  // the exporter reads WAVs
                 val files = wavs.map { it.file }
-                val mp3 = Settings.exportMp3(app)
-                val where = if (mix) StemExporter.exportMix(app, files, d.title, d.muted, d.solo, mp3)
-                            else StemExporter.exportStems(app, files, d.title, which, mp3)
+                val format = Settings.exportFormat(app)
+                val where = if (mix) StemExporter.exportMix(app, files, d.title, d.muted, d.solo, format)
+                            else StemExporter.exportStems(app, files, d.title, which, format)
                 "已存到 $where"
             } catch (e: Exception) {
                 "匯出失敗：${e.message ?: e.javaClass.simpleName}"

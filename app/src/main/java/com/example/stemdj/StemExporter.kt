@@ -17,25 +17,32 @@ import java.nio.ByteOrder
 
 /**
  * Saves separated stems where other apps can see them:
- *   Music/StemDJ/<song>/<song> - 鼓.mp3 (or .wav) … (Android 10+: via MediaStore, no permission)
+ *   Music/StemDJ/<song>/<song> - 鼓.m4a (or .mp3 / .wav) … (Android 10+: via MediaStore, no permission)
  * On Android 8–9 it falls back to the app's own Music folder
  * (Android/data/com.example.stemdj/files/Music/StemDJ/<song>).
  */
+/** 匯出格式. */
+enum class ExportFormat(val label: String, val ext: String, val mime: String) {
+    AAC("AAC 256k", "m4a", "audio/mp4"),
+    MP3("MP3 320k", "mp3", "audio/mpeg"),
+    WAV("WAV 無損", "wav", "audio/wav"),
+}
+
 object StemExporter {
 
     private val LABELS = listOf("鼓", "貝斯", "其他", "人聲", "吉他", "鋼琴")
     private const val MP3_KBPS = 320
 
     /** Saves each chosen stem (indices into drums/bass/other/vocals) as its own file. Returns the folder shown to the user. */
-    fun exportStems(context: Context, stems: List<File>, title: String, which: List<Int>, mp3: Boolean): String {
+    fun exportStems(context: Context, stems: List<File>, title: String, which: List<Int>, format: ExportFormat): String {
         val song = safeName(title)
         for (i in which) {
-            if (mp3) {
-                encodeMix(context, song, "$song - ${LABELS[i]}.mp3", listOf(stems[i]), mp3 = true)
-            } else {
+            if (format == ExportFormat.WAV) {
                 write(context, song, "$song - ${LABELS[i]}.wav", "audio/wav") { out ->
                     FileInputStream(stems[i]).use { it.copyTo(out, 1 shl 16) }
                 }
+            } else {
+                encodeMix(context, song, "$song - ${LABELS[i]}.${format.ext}", listOf(stems[i]), format)
             }
         }
         return folderLabel(context, song)
@@ -46,24 +53,46 @@ object StemExporter {
      * soloed only soloed stems play, otherwise all unmuted ones) into one file.
      * Returns the folder shown to the user, or throws if nothing is audible.
      */
-    fun exportMix(context: Context, stems: List<File>, title: String, muted: List<Boolean>, solo: List<Boolean>, mp3: Boolean): String {
+    fun exportMix(context: Context, stems: List<File>, title: String, muted: List<Boolean>, solo: List<Boolean>, format: ExportFormat): String {
         val anySolo = solo.any { it }
         val audible = stems.indices.filter { if (anySolo) solo[it] else !muted[it] }
         val allButVocals = stems.indices.filter { it != 3 }
         if (audible.isEmpty()) throw IllegalStateException("全部靜音了，沒有東西可以匯出")
         val song = safeName(title)
-        val ext = if (mp3) "mp3" else "wav"
+        val ext = format.ext
         val name = when {
             audible.size == stems.size -> "$song - 混音.$ext"
             audible == allButVocals -> "$song - 伴奏.$ext"
             else -> "$song - " + audible.joinToString("+") { LABELS[it] } + ".$ext"
         }
-        encodeMix(context, song, name, audible.map { stems[it] }, mp3)
+        encodeMix(context, song, name, audible.map { stems[it] }, format)
         return folderLabel(context, song)
     }
 
-    /** Sums the given 16-bit stereo WAVs and writes the result as WAV or MP3. */
-    private fun encodeMix(context: Context, song: String, name: String, files: List<File>, mp3: Boolean) {
+    /** Sums the given 16-bit stereo WAVs and writes the result as AAC, MP3 or WAV. */
+    private fun encodeMix(context: Context, song: String, name: String, files: List<File>, format: ExportFormat) {
+        if (format == ExportFormat.AAC) {
+            // Android's AAC encoder works from a file: the mix as a WAV in the cache first.
+            val tmpWav = File(context.cacheDir, "export-${System.nanoTime()}.wav")
+            val tmpAac = File(context.cacheDir, "export-${System.nanoTime()}.m4a")
+            try {
+                if (files.size == 1) AacFile.encodeWav(files[0], tmpAac)
+                else {
+                    tmpWav.outputStream().use { mixTo(it, files, mp3 = false) }
+                    AacFile.encodeWav(tmpWav, tmpAac)
+                }
+                write(context, song, name, format.mime) { out -> FileInputStream(tmpAac).use { it.copyTo(out, 1 shl 16) } }
+            } finally {
+                tmpWav.delete()
+                tmpAac.delete()
+            }
+            return
+        }
+        write(context, song, name, format.mime) { raw -> mixTo(raw, files, mp3 = format == ExportFormat.MP3) }
+    }
+
+    /** The sum of 16-bit stereo WAVs into [raw], as a WAV or (mp3) MP3 320k. */
+    private fun mixTo(raw: OutputStream, files: List<File>, mp3: Boolean) {
         val inputs = files.map { openWav(it) }
         var enc = 0L
         try {
@@ -75,7 +104,7 @@ object StemExporter {
                 enc = NativeBridge.mp3Open(first.sampleRate, MP3_KBPS)
                 if (enc == 0L) throw IOException("MP3 編碼器無法啟動")
             }
-            write(context, song, name, if (mp3) "audio/mpeg" else "audio/wav") { raw ->
+            run {
                 val out = BufferedOutputStream(raw, 1 shl 16)
                 if (!mp3) out.write(wavHeader(first.sampleRate, frames))
                 val chunk = 8192 // frames

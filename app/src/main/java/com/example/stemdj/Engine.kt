@@ -68,10 +68,13 @@ object Settings {
     fun setNpuPartResults(c: Context, v: String?, e: Engine = Engine.NPU) =
         prefs(c).edit().putString(npuKey("npuPartResults", e), v).apply()
 
-    /** Export format: true = MP3 320 kbps, false = WAV. */
-    fun exportMp3(c: Context): Boolean = prefs(c).getBoolean("exportMp3", true)
-
-    fun setExportMp3(c: Context, v: Boolean) = prefs(c).edit().putBoolean("exportMp3", v).apply()
+    /** 匯出格式 (default AAC, as the songs are kept). Older builds stored just "MP3 or WAV". */
+    fun exportFormat(c: Context): ExportFormat {
+        val p = prefs(c)
+        p.getString("exportFormat", null)?.let { name -> ExportFormat.entries.firstOrNull { it.name == name }?.let { return it } }
+        return if (p.contains("exportMp3") && !p.getBoolean("exportMp3", true)) ExportFormat.WAV else ExportFormat.AAC
+    }
+    fun setExportFormat(c: Context, f: ExportFormat) = prefs(c).edit().putString("exportFormat", f.name).apply()
 
     /** After separating on the phone, time the lyrics to the vocals (Whisper). */
     fun autoLyrics(c: Context): Boolean = prefs(c).getBoolean("autoLyrics", true)

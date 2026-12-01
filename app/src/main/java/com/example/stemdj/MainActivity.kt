@@ -493,13 +493,13 @@ private fun ExportDialog(index: Int, d: DeckUi, vm: DjViewModel, onDismiss: () -
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 val ctx = LocalContext.current
-                var mp3 by remember { mutableStateOf(Settings.exportMp3(ctx)) }
+                var format by remember { mutableStateOf(Settings.exportFormat(ctx)) }
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text("格式", style = MaterialTheme.typography.labelMedium)
-                    FilterChip(selected = mp3, onClick = { mp3 = true; Settings.setExportMp3(ctx, true) },
-                        label = { Text("MP3 320k") })
-                    FilterChip(selected = !mp3, onClick = { mp3 = false; Settings.setExportMp3(ctx, false) },
-                        label = { Text("WAV 無損") })
+                    for (f in ExportFormat.entries) {
+                        FilterChip(selected = format == f, onClick = { format = f; Settings.setExportFormat(ctx, f) },
+                            label = { Text(f.label) })
+                    }
                 }
                 Text("存到「音樂/StemDJ」資料夾，點一軌就存一軌", style = MaterialTheme.typography.bodySmall)
                 for (row in padRows(d.stems)) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
