@@ -92,11 +92,16 @@ set(WHISPER_CURL OFF CACHE BOOL "" FORCE)
 set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
 set(GGML_BACKEND_DL OFF CACHE BOOL "" FORCE)
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+# whisper-abort.patch: the stop (whisperCancel) is checked between graph nodes, not
+# only after a whole 30 s encoder pass (up to a minute on a phone's CPU).
+set(WHISPER_PATCH ${CMAKE_CURRENT_SOURCE_DIR}/whisper-abort.patch)
 FetchContent_Declare(
     whisper
     GIT_REPOSITORY https://github.com/ggml-org/whisper.cpp.git
     GIT_TAG        v1.7.5
     GIT_SHALLOW    TRUE
+    PATCH_COMMAND  sh -c "git apply --reverse --check '${WHISPER_PATCH}' 2>/dev/null || git apply '${WHISPER_PATCH}'"
+    UPDATE_DISCONNECTED TRUE
 )
 FetchContent_MakeAvailable(whisper)
 
