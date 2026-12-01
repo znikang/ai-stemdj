@@ -152,10 +152,22 @@ object LyricsAligner {
         val matched = r.count
 
         // Unmatched units: a line with no match at all goes to its LRC time (when
-        // there is one); otherwise between matched neighbours (staying next to their
-        // own line across a pause), else spread evenly.
+        // there is one), its characters spread over the time it has (see pace);
+        // otherwise between matched neighbours (staying next to their own line across
+        // a pause), else spread evenly.
         val known = times.indices.filter { times[it] != null }
         val matchedLines = known.map { lu[it].line }.toSet()
+        // Seconds per unit for an unheard line starting at [start]: the time until the
+        // next heard unit / the next line's LRC time (minus a short gap), shared by its
+        // units — 0.15..0.6 s each, so it neither races ahead of a slow song (a fixed
+        // 0.25 s did) nor crawls through an instrumental break.
+        fun pace(line: Int, start: Double, q: Int?): Double {
+            val count = lu.count { it.line == line }.coerceAtLeast(1)
+            var room = Double.MAX_VALUE
+            if (q != null) room = times[q]!! - start
+            if (lrcTimes != null && line + 1 < lrcTimes.size) room = minOf(room, lrcTimes[line + 1] / 1000.0 + lrcOffset - start)
+            return if (room == Double.MAX_VALUE) 0.3 else ((room - 0.3) / count).coerceIn(0.15, 0.6)
+        }
         for (k in 0 until n) {
             if (times[k] != null) continue
             val p = known.lastOrNull { it < k }
@@ -163,8 +175,10 @@ object LyricsAligner {
             times[k] = when {
                 lrcTimes != null && lu[k].line < lrcTimes.size && lu[k].line !in matchedLines -> {
                     val first = lu.indexOfFirst { it.line == lu[k].line }
-                    var t = lrcTimes[lu[k].line] / 1000.0 + lrcOffset + 0.25 * (k - first)
-                    if (p != null) t = maxOf(t, times[p]!! + 0.05)
+                    val before = known.lastOrNull { it < first }
+                    var start = lrcTimes[lu[k].line] / 1000.0 + lrcOffset
+                    if (before != null) start = maxOf(start, times[before]!! + 0.05)
+                    var t = start + pace(lu[k].line, start, q) * (k - first)
                     if (q != null) t = minOf(t, times[q]!! - 0.05)
                     maxOf(0.0, t)
                 }
@@ -182,7 +196,8 @@ object LyricsAligner {
                 }
                 lrcTimes != null && lu[k].line < lrcTimes.size -> {
                     val first = lu.indexOfFirst { it.line == lu[k].line }
-                    lrcTimes[lu[k].line] / 1000.0 + 0.25 * (k - first)
+                    val start = lrcTimes[lu[k].line] / 1000.0
+                    start + pace(lu[k].line, start, q) * (k - first)
                 }
                 p != null -> times[p]!! + 0.3 * (k - p)
                 q != null -> maxOf(0.0, times[q]!! - 0.3 * (q - k))
