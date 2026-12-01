@@ -63,8 +63,11 @@ FN(void, whisperFree)(JNIEnv*, jobject, jlong h) {
 // Set by whisperCancel(): the running transcription stops at its next step.
 static std::atomic<bool> gAbort{false};
 
-// Stops a transcription running on another thread (e.g. the app left the screen).
+// Stops a transcription running on another thread (e.g. the app left the screen),
+// or the next one: it stays set (a stop that comes while the model is still
+// loading must not be lost) until whisperResetCancel().
 FN(void, whisperCancel)(JNIEnv*, jobject) { gAbort.store(true); }
+FN(void, whisperResetCancel)(JNIEnv*, jobject) { gAbort.store(false); }
 
 // Transcribes a WAV (any rate / channels) -> JSON:
 //   [{"text": "...", "words": [{"w": "...", "s": sec, "e": sec}, ...]}, ...]
@@ -85,7 +88,6 @@ FN(jstring, whisperTranscribeWav)(JNIEnv* env, jobject, jlong h, jstring jwav, j
         ? std::move(mono) : stemdj::resample(mono.data(), n, buf.sampleRate, WHISPER_SAMPLE_RATE);
 
     const std::string lang = jstr(env, jlang);
-    gAbort.store(false);
     whisper_full_params p = whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
     // whisperCancel() stops it between steps (null comes back, as on a failure).
     p.abort_callback = [](void*) -> bool { return gAbort.load(); };

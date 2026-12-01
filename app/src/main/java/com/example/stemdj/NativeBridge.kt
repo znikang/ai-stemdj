@@ -79,7 +79,9 @@ object NativeBridge {
     external fun whisperInit(modelPath: String): Long
     external fun whisperFree(ctx: Long)
     /** JSON [{"text", "words": [{"w", "s", "e"}]}] or null. Slow: background thread. */
-    /** Stops a whisperTranscribeWav running on another thread (it returns null). */
+    /** Stops a whisperTranscribeWav running on another thread, or the next one (it returns null), until reset. */
     external fun whisperCancel()
+    /** Lets transcriptions run again after whisperCancel(). */
+    external fun whisperResetCancel()
     external fun whisperTranscribeWav(ctx: Long, wavPath: String, language: String?, threads: Int): String?
 }
