@@ -23,6 +23,11 @@ public:
     void stop();
 
     StemEngine* engine() { return engine_.get(); }
+
+    // Seconds between rendering a frame and it leaving the speaker (buffers, DAC,
+    // Bluetooth), from the stream's timestamps, smoothed. 0 until the device has
+    // said (or when it can't). Control thread only.
+    double outputLatency();
     int sampleRate() const { return sampleRate_; }
 
     oboe::DataCallbackResult onAudioReady(oboe::AudioStream* stream, void* audioData,
@@ -38,6 +43,7 @@ private:
     std::unique_ptr<StemEngine> engine_;
     int sampleRate_;
     bool wantRunning_ = false;  // guarded by lock_; stops reopen after an explicit stop()
+    double latency_ = 0;        // guarded by lock_; see outputLatency()
 };
 
 }  // namespace stemdj

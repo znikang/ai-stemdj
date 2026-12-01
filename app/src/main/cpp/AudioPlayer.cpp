@@ -13,6 +13,7 @@ AudioPlayer::AudioPlayer() : engine_(std::make_unique<StemEngine>(48000.0)), sam
 AudioPlayer::~AudioPlayer() { stop(); }
 
 bool AudioPlayer::openStream() {
+    latency_ = 0;  // a new device (e.g. Bluetooth): measure again
     oboe::AudioStreamBuilder b;
     b.setDirection(oboe::Direction::Output)
         ->setPerformanceMode(oboe::PerformanceMode::LowLatency)
@@ -41,6 +42,17 @@ bool AudioPlayer::openStream() {
     LOGI("stream open: %d Hz, burst %d, %s", sr, stream_->getFramesPerBurst(),
          stream_->getSharingMode() == oboe::SharingMode::Exclusive ? "exclusive" : "shared");
     return stream_->requestStart() == oboe::Result::OK;
+}
+
+double AudioPlayer::outputLatency() {
+    std::lock_guard<std::mutex> g(lock_);
+    if (!stream_) return latency_;
+    auto r = stream_->calculateLatencyMillis();  // fails until frames are flowing
+    if (r) {
+        const double s = r.value() / 1000.0;
+        if (s > 0 && s < 1.0) latency_ = latency_ <= 0 ? s : latency_ * 0.9 + s * 0.1;
+    }
+    return latency_;
 }
 
 bool AudioPlayer::start() {
