@@ -112,8 +112,8 @@ class PhoneLyrics(private val context: Context) {
             lines = current.synced.map { it.text }
             times = current.synced.map { it.timeMs }
         } else {
-            status("找歌詞（LRCLIB）…")
-            hit = runCatching { LrcLib.find(tags) }.getOrNull()
+            status("找歌詞（LRCLIB／酷狗）…")
+            hit = LyricsFinder.find(tags)
             val parsed = hit?.synced?.let { LrcParser.parse(it) }.orEmpty()
             lines = if (parsed.isNotEmpty()) parsed.map { it.text } else hit?.plain?.lines()?.map { it.trim() }?.filter { it.isNotEmpty() }.orEmpty()
             times = if (parsed.isNotEmpty()) parsed.map { it.timeMs } else null

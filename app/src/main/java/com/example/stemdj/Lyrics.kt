@@ -237,9 +237,11 @@ object LrcLib {
     data class Hit(
         val id: Long, val trackName: String, val artistName: String, val albumName: String,
         val durationSec: Double, val synced: String?, val plain: String?, val instrumental: Boolean,
+        /** Where it came from: "LRCLIB" or "酷狗" (Kugou, see [Kugou]). */
+        val source: String = "LRCLIB",
     ) {
         fun toLyrics() = SongLyrics(
-            "LRCLIB", id, trackName, artistName, durationSec,
+            source, id, trackName, artistName, durationSec,
             synced?.let { LrcParser.parse(it) }.orEmpty(), plain.orEmpty(),
         )
     }
@@ -365,4 +367,75 @@ class LyricsStore(context: Context) {
     fun saveTags(key: String, t: SongTags) = File(dir(key), "tags.json").writeText(
         JSONObject().put("title", t.title).put("artist", t.artist).put("album", t.album).put("duration", t.durationSec).toString()
     )
+}
+
+/**
+ * Kugou's lyrics service (lyrics.kugou.com, the one desktop players use; no
+ * key, works outside China, strong on Chinese and Japanese songs): the second
+ * source when LRCLIB has nothing. Unofficial: any failure just means no hit.
+ * Blocking calls: use from Dispatchers.IO.
+ */
+object Kugou {
+    private const val BASE = "https://lyrics.kugou.com"
+
+    /** Synced lyrics for "artist title" (or the title), closest length first; at most [max] downloads. */
+    fun search(keyword: String, durationSec: Double, max: Int = 3): List<LrcLib.Hit> {
+        if (keyword.isBlank()) return emptyList()
+        val q = "ver=1&man=yes&client=pc&keyword=" + URLEncoder.encode(keyword.trim(), "UTF-8") +
+            "&duration=" + (if (durationSec > 0) (durationSec * 1000).toLong().toString() else "") + "&hash="
+        val body = http("$BASE/search?$q") ?: return emptyList()
+        val cands = JSONObject(body).optJSONArray("candidates") ?: return emptyList()
+        val list = (0 until cands.length()).map { cands.getJSONObject(it) }
+            .filter { it.optString("id").isNotBlank() && it.optString("accesskey").isNotBlank() }
+            .sortedWith(compareBy<JSONObject>(
+                { if (durationSec > 0 && kotlin.math.abs(it.optLong("duration") / 1000.0 - durationSec) > 4) 1 else 0 },
+                { -it.optInt("score") },
+            ))
+        return list.take(max).mapNotNull { c -> runCatching { download(c) }.getOrNull() }
+    }
+
+    /** Best automatic pick for [t]: "artist title", then the title alone. */
+    fun find(t: SongTags): LrcLib.Hit? {
+        val keys = listOf(listOf(t.artist, t.title).filter { it.isNotBlank() }.joinToString(" "), t.title).distinct()
+        for (k in keys) runCatching { search(k, t.durationSec, 1) }.getOrNull()?.firstOrNull()?.let { return it }
+        return null
+    }
+
+    private fun download(c: JSONObject): LrcLib.Hit? {
+        val url = "$BASE/download?ver=1&client=pc&fmt=lrc&charset=utf8&id=" + URLEncoder.encode(c.optString("id"), "UTF-8") +
+            "&accesskey=" + URLEncoder.encode(c.optString("accesskey"), "UTF-8")
+        val body = http(url) ?: return null
+        val content = JSONObject(body).optString("content").ifBlank { return null }
+        val lrc = String(android.util.Base64.decode(content, android.util.Base64.DEFAULT), Charsets.UTF_8).removePrefix("\uFEFF")
+        if (LrcParser.parse(lrc).none { it.text.isNotBlank() }) return null
+        return LrcLib.Hit(
+            id = c.optString("id").toLongOrNull() ?: c.optString("id").hashCode().toLong(),
+            trackName = c.optString("song"), artistName = c.optString("singer"), albumName = "",
+            durationSec = c.optLong("duration") / 1000.0, synced = lrc, plain = null, instrumental = false,
+            source = "酷狗",
+        )
+    }
+
+    /** GET; null on 404 / not OK. Throws on network errors. */
+    private fun http(url: String): String? {
+        val c = URL(url).openConnection() as HttpURLConnection
+        c.connectTimeout = 8000
+        c.readTimeout = 15000
+        c.setRequestProperty("User-Agent", "Mozilla/5.0")
+        try {
+            return when (c.responseCode) {
+                200 -> c.inputStream.bufferedReader().use { it.readText() }
+                404 -> null
+                else -> throw java.io.IOException("Kugou HTTP ${c.responseCode}")
+            }
+        } finally {
+            c.disconnect()
+        }
+    }
+}
+
+/** Automatic lyrics: LRCLIB first, then Kugou. */
+object LyricsFinder {
+    fun find(t: SongTags): LrcLib.Hit? =
+        runCatching { LrcLib.find(t) }.getOrNull() ?: runCatching { Kugou.find(t) }.getOrNull()
 }
