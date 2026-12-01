@@ -120,7 +120,8 @@ class MacClient(private val context: Context) {
         val size = if (uri.scheme == "file") File(uri.path ?: "").length().takeIf { it > 0 } ?: -1L
         else context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)
             ?.use { c -> if (c.moveToFirst()) c.getLong(0) else -1L } ?: -1L
-        val c = open(mac, "POST", "/jobs?name=" + URLEncoder.encode(title, "UTF-8"))
+        // karaoke=1: the Mac's fast mode (less chunk overlap, the two karaoke files made first).
+        val c = open(mac, "POST", "/jobs?name=" + URLEncoder.encode(title, "UTF-8") + if (karaoke) "&karaoke=1" else "")
         c.doOutput = true
         c.setRequestProperty("Content-Type", "application/octet-stream")
         if (size > 0) c.setFixedLengthStreamingMode(size) else c.setChunkedStreamingMode(64 * 1024)
