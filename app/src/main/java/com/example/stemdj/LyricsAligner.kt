@@ -59,6 +59,54 @@ object LyricsAligner {
 
     class Result(val lines: List<AlignedLine>, val matched: Double)
 
+    /** Per line: heard start minus LRC start (s), null for a line not heard. */
+    private fun lineOffsets(count: Int, lrcTimes: List<Long>, heardStart: (Int) -> Double?): Array<Double?> =
+        Array(count) { li -> heardStart(li)?.minus(lrcTimes[li] / 1000.0) }
+
+    /**
+     * Per line, the offset most heard lines around it agree on (within 1 s): the
+     * lines up to 4 away, or the 3 nearest heard on each side when there are fewer.
+     * A few wrongly matched lines (a chorus matched to another repeat) are outvoted.
+     */
+    fun localOffsets(off: Array<Double?>): DoubleArray {
+        val heard = off.indices.filter { off[it] != null }
+        if (heard.isEmpty()) return DoubleArray(off.size)
+        return DoubleArray(off.size) { li ->
+            var near = heard.filter { kotlin.math.abs(it - li) <= 4 }
+            if (near.size < 3) near = heard.sortedBy { kotlin.math.abs(it - li) }.take(6)
+            val v = near.map { off[it]!! }
+            val best = v.maxByOrNull { c -> v.count { kotlin.math.abs(it - c) <= 1.0 } }!!
+            val agree = v.filter { kotlin.math.abs(it - best) <= 1.0 }.sorted()
+            agree[agree.size / 2]
+        }
+    }
+
+    /**
+     * Offsets for every line: heard lines keep theirs; an unheard line takes the
+     * previous heard line's, unless the biggest LRC gap between those two heard
+     * lines comes before it (a solo / MC that is longer or shorter live): then
+     * the next heard line's.
+     */
+    fun fillOffsets(off: Array<Double?>, lrcTimes: List<Long>): DoubleArray {
+        val heard = off.indices.filter { off[it] != null }
+        if (heard.isEmpty()) return DoubleArray(off.size)
+        return DoubleArray(off.size) { li ->
+            off[li] ?: run {
+                val p = heard.lastOrNull { it < li }
+                val q = heard.firstOrNull { it > li }
+                when {
+                    p == null -> off[q!!]!!
+                    q == null -> off[p]!!
+                    kotlin.math.abs(off[p]!! - off[q]!!) <= 1.0 -> off[p]!!
+                    else -> {
+                        val gapAt = (p until q).maxByOrNull { lrcTimes[it + 1] - lrcTimes[it] }!!
+                        if (gapAt < li) off[q]!! else off[p]!!
+                    }
+                }
+            }
+        }
+    }
+
     fun align(lines: List<String>, lrcTimes: List<Long>?, heard: List<HeardWord>): Result {
         data class LU(val disp: String, val key: String, val line: Int)
         data class HU(val key: String, val t: Double, val d: Double)
@@ -127,25 +175,24 @@ object LyricsAligner {
         var r = match(null)
         // With LRC line times, match again with each unit kept near its line's slot:
         // repeated lyrics (a chorus) can otherwise match the wrong repeat. The slots
-        // move by the song's offset between the LRC and this recording: the most
-        // common one among the lines' first matches (a few wrong lines don't count).
-        var lrcOffset = 0.0
-        if (lrcTimes != null && lrcTimes.size >= lines.size) {
-            val lineOff = lines.indices.mapNotNull { li ->
-                (0 until n).filter { lu[it].line == li }.mapNotNull { r.times[it] }.minOrNull()?.minus(lrcTimes[li] / 1000.0)
-            }.filter { kotlin.math.abs(it) < 15 }
-            if (lineOff.isNotEmpty()) {
-                val best = lineOff.maxByOrNull { c -> lineOff.count { kotlin.math.abs(it - c) <= 1.0 } }!!
-                val near = lineOff.filter { kotlin.math.abs(it - best) <= 1.0 }.sorted()
-                lrcOffset = near[near.size / 2]
-            }
-            val off = lrcOffset
+        // move by the offset between the LRC and this recording — not one offset for
+        // the whole song: a live version's solo, MC or extended intro shifts everything
+        // after it. So each line uses the offset its neighbours agree on (see localOffsets).
+        val hasLrc = lrcTimes != null && lrcTimes.size >= lines.size
+        var lineOff = DoubleArray(lines.size)
+        if (hasLrc) {
+            val first = localOffsets(lineOffsets(lines.size, lrcTimes!!) { li -> (0 until n).filter { lu[it].line == li }.mapNotNull { r.times[it] }.minOrNull() })
             r = match { k, t ->
                 val li = lu[k].line
+                val off = first[li]
                 val start = lrcTimes[li] / 1000.0 + off
                 val end = (if (li + 1 < lrcTimes.size) lrcTimes[li + 1] / 1000.0 else lrcTimes[li] / 1000.0 + 20) + off
                 t >= start - 4 && t <= end + 4
             }
+            // The final offsets: each heard line its own; an unheard one takes a neighbour's
+            // (the one on its side of the biggest LRC gap between them: where a solo is).
+            val heardOff = lineOffsets(lines.size, lrcTimes) { li -> (0 until n).filter { lu[it].line == li }.mapNotNull { r.times[it] }.minOrNull() }
+            lineOff = fillOffsets(heardOff, lrcTimes)
         }
         val times = r.times
         val durs = r.durs
@@ -165,7 +212,7 @@ object LyricsAligner {
             val count = lu.count { it.line == line }.coerceAtLeast(1)
             var room = Double.MAX_VALUE
             if (q != null) room = times[q]!! - start
-            if (lrcTimes != null && line + 1 < lrcTimes.size) room = minOf(room, lrcTimes[line + 1] / 1000.0 + lrcOffset - start)
+            if (lrcTimes != null && line + 1 < lrcTimes.size && line + 1 < lineOff.size) room = minOf(room, lrcTimes[line + 1] / 1000.0 + lineOff[line + 1] - start)
             return if (room == Double.MAX_VALUE) 0.3 else ((room - 0.3) / count).coerceIn(0.15, 0.6)
         }
         for (k in 0 until n) {
@@ -176,7 +223,7 @@ object LyricsAligner {
                 lrcTimes != null && lu[k].line < lrcTimes.size && lu[k].line !in matchedLines -> {
                     val first = lu.indexOfFirst { it.line == lu[k].line }
                     val before = known.lastOrNull { it < first }
-                    var start = lrcTimes[lu[k].line] / 1000.0 + lrcOffset
+                    var start = lrcTimes[lu[k].line] / 1000.0 + lineOff[lu[k].line]
                     if (before != null) start = maxOf(start, times[before]!! + 0.05)
                     var t = start + pace(lu[k].line, start, q) * (k - first)
                     if (q != null) t = minOf(t, times[q]!! - 0.05)
@@ -196,7 +243,7 @@ object LyricsAligner {
                 }
                 lrcTimes != null && lu[k].line < lrcTimes.size -> {
                     val first = lu.indexOfFirst { it.line == lu[k].line }
-                    val start = lrcTimes[lu[k].line] / 1000.0
+                    val start = lrcTimes[lu[k].line] / 1000.0 + (lineOff.getOrNull(lu[k].line) ?: 0.0)
                     start + pace(lu[k].line, start, q) * (k - first)
                 }
                 p != null -> times[p]!! + 0.3 * (k - p)
