@@ -16,7 +16,7 @@ import org.json.JSONObject
  * Where things live on disk (compressed only):
  *   files/models/<model>.bin                       model copied out of the APK once
  *   files/stems/<key>/source.<ext>                 the picked file, as it was (plays before the stems exist)
- *   files/stems/<key>/<engine>/<stem>.mp3          stems: as the Mac sends them, or encoded here (256 kbps)
+ *   files/stems/<key>/<engine>/<stem>.m4a          stems (AAC 256 kbps): as the Mac sends them, or encoded here
  * WAVs exist only for a moment: decoded into cache/wav to be read ([asWavs],
  * [originalWav]), or a separation's output until [compress]. Older versions'
  * WAV stems and mix.wav are still read, and compressed at start.
@@ -96,12 +96,11 @@ class StemRepository(private val context: Context) {
     /** Stems are cached per engine so both can be compared on the same song. */
     fun stemDir(key: String, engine: Engine) = File(File(stemsRoot, key), engine.dirName)
 
-    /** The stems of a separation: MP3, or a WAV (older versions / not compressed yet). */
+    /** The stems of a separation: AAC (.m4a), or MP3 / WAV (older builds, or not compressed yet). */
     fun stemFiles(key: String, engine: Engine): List<File> =
         STEM_NAMES.take(engine.stems).map { name ->
-            val mp3 = File(stemDir(key, engine), "$name.mp3")
-            val wav = File(stemDir(key, engine), "$name.wav")
-            if (!mp3.isFile && wav.isFile) wav else mp3
+            STEM_EXTENSIONS.map { File(stemDir(key, engine), "$name.$it") }.firstOrNull { it.isFile }
+                ?: File(stemDir(key, engine), "$name.m4a")
         }
 
     fun isSeparated(key: String, engine: Engine) =
@@ -128,7 +127,7 @@ class StemRepository(private val context: Context) {
         return Wav(out, temp = true)
     }
 
-    /** [files] as WAVs: WAVs as they are, MP3s decoded into the cache, all at once. Blocking. */
+    /** [files] as WAVs: WAVs as they are, the others decoded into the cache, all at once. Blocking. */
     suspend fun asWavs(files: List<File>): List<Wav> = coroutineScope {
         val jobs = files.mapIndexed { i, f ->
             async(Dispatchers.Default) {
@@ -164,17 +163,17 @@ class StemRepository(private val context: Context) {
     }
 
     /**
-     * Every WAV of a song encoded to MP3 and deleted: the stems of each engine,
+     * Every WAV of a song encoded to AAC (.m4a) and deleted: the stems of each engine,
      * and an older mix.wav (dropped when the song has its source or stems, else kept as
-     * source.mp3). Blocking, seconds per file.
+     * source.m4a). Blocking, seconds per file.
      */
     fun compress(key: String) {
         for (engine in Engine.entries) {
-            for (name in STEM_NAMES.reversed()) {
+            for (name in STEM_NAMES) {
                 val wav = File(stemDir(key, engine), "$name.wav")
                 if (wav.length() <= 44) continue
-                val mp3 = File(stemDir(key, engine), "$name.mp3")
-                if (!mp3.isFile) NativeBridge.mp3EncodeFile(wav.path, mp3.path, KBPS)?.let { error(it) }
+                val m4a = File(stemDir(key, engine), "$name.m4a")
+                if (!m4a.isFile && !File(stemDir(key, engine), "$name.mp3").isFile) AacFile.encodeWav(wav, m4a, BITRATE)
                 wav.delete()
             }
         }
@@ -182,7 +181,7 @@ class StemRepository(private val context: Context) {
         if (mix.exists()) {
             if (sourceFile(key) != null || Engine.entries.any { isSeparated(key, it) }) mix.delete()
             else {
-                NativeBridge.mp3EncodeFile(mix.path, File(songDir(key), "source.mp3").path, KBPS)?.let { error(it) }
+                AacFile.encodeWav(mix, File(songDir(key), "source.m4a"), BITRATE)
                 mix.delete()
             }
         }
@@ -243,8 +242,9 @@ class StemRepository(private val context: Context) {
         fun statusKey(key: String, engine: Engine) = "$key/${engine.dirName}"
 
         val STEM_NAMES = listOf("drums", "bass", "other", "vocals", "guitar", "piano")
-        /** Stems encoded on the phone (the Mac sends 320 kbps). */
-        const val KBPS = 256
+        /** How stems are kept: AAC (.m4a) at this bit rate, as the Mac sends them too. Older builds: MP3 / WAV. */
+        const val BITRATE = 256_000
+        val STEM_EXTENSIONS = listOf("m4a", "mp3", "wav")
         private const val HASH_PREFIX_BYTES = 256L * 1024
     }
 }

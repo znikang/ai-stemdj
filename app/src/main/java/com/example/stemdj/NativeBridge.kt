@@ -74,8 +74,6 @@ object NativeBridge {
     external fun mp3Encode(enc: Long, pcm: ShortArray, frames: Int): ByteArray?
     external fun mp3Finish(enc: Long): ByteArray
     external fun mp3Close(enc: Long)
-    /** A 16-bit WAV -> MP3 file (CBR [kbps]); stems are kept as MP3. Null or an error. */
-    external fun mp3EncodeFile(wavPath: String, mp3Path: String, kbps: Int): String?
 
     // whisper.cpp: word-timed lyrics on the phone (whisper_jni.cpp)
     external fun whisperInit(modelPath: String): Long

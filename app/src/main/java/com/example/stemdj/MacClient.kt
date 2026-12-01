@@ -33,7 +33,7 @@ data class MacJob(val key: String, val title: String, val stage: String, val pro
 
 /**
  * Talks to the Mac app (see ai-stemdj-mac RemoteServer.swift): discovery,
- * pairing, upload -> wait -> download of the six BS-RoFormer SW stems (MP3, or
+ * pairing, upload -> wait -> download of the six BS-RoFormer SW stems (AAC, or
  * WAV from an older Mac).
  * Blocking network calls: call the suspend functions from Dispatchers.IO.
  */
@@ -188,23 +188,23 @@ class MacClient(private val context: Context) {
     }
 
     /**
-     * The karaoke app's two files as MP3 (instrumental.mp3 = every stem but the
-     * vocals, vocals.mp3), a tenth of the six WAVs. False if this Mac's StemDJ
+     * The karaoke app's two files as AAC (instrumental.m4a = every stem but the
+     * vocals, vocals.m4a), a fifth of the six WAVs. False if this Mac's StemDJ
      * is too old to make them (then download the stems).
      */
     private fun downloadKaraoke(mac: MacService, id: String, outDir: File, onStage: (String, Float) -> Unit): Boolean {
         outDir.mkdirs()
         for ((i, name) in listOf("instrumental", "vocals").withIndex()) {
-            onStage(if (i == 0) "下載伴奏（Mac 轉 MP3）" else "下載人聲", i / 2f)
-            val conn = open(mac, "GET", "/jobs/$id/karaoke/$name.mp3")
-            conn.readTimeout = 180_000  // the first request makes the MP3
+            onStage(if (i == 0) "下載伴奏（Mac 轉 AAC）" else "下載人聲", i / 2f)
+            val conn = open(mac, "GET", "/jobs/$id/karaoke/$name.m4a")
+            conn.readTimeout = 180_000  // the first request makes the file
             val code = conn.responseCode
             if (code == 404 && i == 0) { conn.disconnect(); return false }
             if (code != 200) throw IOException("下載 $name 失敗（HTTP $code）")
-            val tmp = File(outDir, "$name.mp3.part")
+            val tmp = File(outDir, "$name.m4a.part")
             conn.inputStream.use { input -> tmp.outputStream().use { input.copyTo(it, 256 * 1024) } }
             conn.disconnect()
-            if (!tmp.renameTo(File(outDir, "$name.mp3"))) throw IOException("存不了 $name")
+            if (!tmp.renameTo(File(outDir, "$name.m4a"))) throw IOException("存不了 $name")
         }
         File(outDir, "mac_id").writeText(id)
         onStage("完成", 1f)
@@ -218,14 +218,14 @@ class MacClient(private val context: Context) {
     }
 
     /**
-     * The stems as MP3 (320 kbps, a tenth of the WAVs) when the Mac's StemDJ can
-     * make them (<name>.mp3), else WAV (<name>.wav) from an older one.
+     * The stems as AAC (.m4a 256 kbps, a fifth of the WAVs) when the Mac's StemDJ
+     * can make them, else WAV (<name>.wav) from an older one.
      */
     private fun downloadStems(mac: MacService, id: String, stems: List<String>, outDir: File, onStage: (String, Float) -> Unit) {
         outDir.mkdirs()
-        var ext = "mp3"
+        var ext = "m4a"
         stems.forEachIndexed { i, name ->
-            onStage(if (i == 0) "下載分軌（Mac 轉 MP3）" else "下載分軌", i.toFloat() / stems.size)
+            onStage(if (i == 0) "下載分軌（Mac 轉 AAC）" else "下載分軌", i.toFloat() / stems.size)
             var conn = open(mac, "GET", "/jobs/$id/stems/$name.$ext").apply { readTimeout = 180_000 }
             if (i == 0 && conn.responseCode == 404) {
                 conn.disconnect()
@@ -236,8 +236,7 @@ class MacClient(private val context: Context) {
             val tmp = File(outDir, "$name.$ext.part")
             conn.inputStream.use { input -> tmp.outputStream().use { input.copyTo(it, 256 * 1024) } }
             conn.disconnect()
-            File(outDir, "$name.mp3").delete()
-            File(outDir, "$name.wav").delete()
+            for (e in listOf("m4a", "mp3", "wav")) File(outDir, "$name.$e").delete()
             if (!tmp.renameTo(File(outDir, "$name.$ext"))) throw IOException("存不了 $name")
         }
         File(outDir, "mac_id").writeText(id)  // to ask for the lyrics later

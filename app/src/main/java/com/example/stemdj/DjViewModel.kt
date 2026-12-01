@@ -592,7 +592,7 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
     init { mac.startDiscovery() }
 
     init {
-        // Songs from before compressed storage (WAV stems, mix.wav): MP3, one by one in the background.
+        // Songs from before compressed storage (WAV stems, mix.wav): AAC, one by one in the background.
         viewModelScope.launch(Dispatchers.IO) {
             repo.cleanCache()
             kotlinx.coroutines.delay(20_000)
@@ -606,7 +606,7 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
             }
             if (n > 0) {
                 refreshLibrary()
-                messages.tryEmit("已把 $n 首歌改存成 MP3（省空間）")
+                messages.tryEmit("已把 $n 首歌改存成 AAC（省空間）")
             }
         }
     }
@@ -1026,7 +1026,7 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
         else updateDeck(deck) { it.copy(stage = "切換到分軌…", sepSeconds = sepSeconds) }
         viewModelScope.launch(Dispatchers.IO) {
             val app = getApplication<StemDJApp>()
-            // Stems are kept as MP3: decoded (all at once, a second or two) for the load, then deleted.
+            // Stems are kept as AAC: decoded (all at once, a second or two) for the load, then deleted.
             val wavs = try {
                 repo.asWavs(repo.stemFiles(key, engine))
             } catch (e: Exception) {

@@ -169,7 +169,7 @@ class SeparationService : Service() {
             })
             when (err) {
                 null -> {
-                    // Kept as MP3: the stems just written are encoded and the WAVs deleted — before it
+                    // Kept as AAC: the stems just written are encoded and the WAVs deleted — before it
                     // counts as done, so nothing reads a WAV that is about to go.
                     report("壓縮存檔", 1f)
                     runCatching { repo.compress(job.songKey) }

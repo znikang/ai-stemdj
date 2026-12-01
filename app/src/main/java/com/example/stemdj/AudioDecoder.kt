@@ -43,6 +43,9 @@ object AudioDecoder {
             var sampleRate = inFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
             var channels = inFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
             var encoding = AudioFormat.ENCODING_PCM_16BIT
+            // AAC / MP3 start with the encoder's priming samples; the file says how many (when it does).
+            val delayFrames = if (inFormat.containsKey("encoder-delay")) inFormat.getInteger("encoder-delay").coerceIn(0, 1 shl 16) else 0
+            var skipBytes = -1L  // set once the output channels are known
 
             val c = MediaCodec.createDecoderByType(inFormat.getString(MediaFormat.KEY_MIME)!!)
             codec = c
@@ -84,8 +87,10 @@ object AudioDecoder {
                             buf.limit(info.offset + info.size)
                             // 16-bit output is never larger than the decoded input (float -> half size).
                             if (scratch.size < info.size) scratch = ByteArray(info.size)
-                            val written = writePcm16(buf, encoding, scratch, os)
-                            dataBytes += written
+                            if (skipBytes < 0) skipBytes = delayFrames.toLong() * channels * 2
+                            val written = writePcm16(buf, encoding, scratch, os, skipBytes)
+                            skipBytes = maxOf(0L, skipBytes - written.second)
+                            dataBytes += written.first
                             c.releaseOutputBuffer(outIdx, false)
                             if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outputDone = true
                             if (durationUs > 0) {
@@ -111,24 +116,28 @@ object AudioDecoder {
         }
     }
 
-    /** Writes the buffer as 16-bit LE PCM, converting from float if needed. Returns bytes written. */
-    private fun writePcm16(buf: ByteBuffer, encoding: Int, scratch: ByteArray, os: BufferedOutputStream): Int {
-        return if (encoding == AudioFormat.ENCODING_PCM_FLOAT) {
+    /**
+     * Writes the buffer as 16-bit LE PCM, converting from float if needed, leaving
+     * out its first [skip] bytes (priming). Returns (bytes written, bytes skipped).
+     */
+    private fun writePcm16(buf: ByteBuffer, encoding: Int, scratch: ByteArray, os: BufferedOutputStream, skip: Long): Pair<Int, Int> {
+        val n = if (encoding == AudioFormat.ENCODING_PCM_FLOAT) {
             val fb = buf.slice().order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
-            val n = fb.remaining()
-            for (i in 0 until n) {
+            val count = fb.remaining()
+            for (i in 0 until count) {
                 val v = (fb.get(i).coerceIn(-1f, 1f) * 32767f).roundToInt()
                 scratch[2 * i] = v.toByte()
                 scratch[2 * i + 1] = (v shr 8).toByte()
             }
-            os.write(scratch, 0, 2 * n)
-            2 * n
+            2 * count
         } else {
-            val n = buf.remaining()
-            buf.get(scratch, 0, n)
-            os.write(scratch, 0, n)
-            n
+            val count = buf.remaining()
+            buf.get(scratch, 0, count)
+            count
         }
+        val skipped = minOf(skip, n.toLong()).toInt()
+        os.write(scratch, skipped, n - skipped)
+        return (n - skipped) to skipped
     }
 
     private fun writeHeader(file: File, sampleRate: Int, channels: Int, dataBytes: Long) {
