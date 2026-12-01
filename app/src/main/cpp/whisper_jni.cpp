@@ -1,6 +1,7 @@
 // whisper.cpp (MIT) for word-timed lyrics on the phone: the separated vocals
 // are transcribed with token timestamps; Kotlin aligns the lyrics to them
 // (same method as the Mac / iPhone apps, which use WhisperKit).
+#include <atomic>
 #include <jni.h>
 
 #include <algorithm>
@@ -59,6 +60,12 @@ FN(void, whisperFree)(JNIEnv*, jobject, jlong h) {
     if (h) whisper_free(reinterpret_cast<whisper_context*>(h));
 }
 
+// Set by whisperCancel(): the running transcription stops at its next step.
+static std::atomic<bool> gAbort{false};
+
+// Stops a transcription running on another thread (e.g. the app left the screen).
+FN(void, whisperCancel)(JNIEnv*, jobject) { gAbort.store(true); }
+
 // Transcribes a WAV (any rate / channels) -> JSON:
 //   [{"text": "...", "words": [{"w": "...", "s": sec, "e": sec}, ...]}, ...]
 // "words" are Whisper's tokens with their times (merged into words for Latin
@@ -78,7 +85,13 @@ FN(jstring, whisperTranscribeWav)(JNIEnv* env, jobject, jlong h, jstring jwav, j
         ? std::move(mono) : stemdj::resample(mono.data(), n, buf.sampleRate, WHISPER_SAMPLE_RATE);
 
     const std::string lang = jstr(env, jlang);
+    gAbort.store(false);
     whisper_full_params p = whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
+    // whisperCancel() stops it between steps (null comes back, as on a failure).
+    p.abort_callback = [](void*) -> bool { return gAbort.load(); };
+    p.abort_callback_user_data = nullptr;
+    p.encoder_begin_callback = [](whisper_context*, whisper_state*, void*) -> bool { return !gAbort.load(); };
+    p.encoder_begin_callback_user_data = nullptr;
     p.n_threads = std::max(1, static_cast<int>(threads));
     p.language = lang.empty() ? "auto" : lang.c_str();
     p.detect_language = false;
