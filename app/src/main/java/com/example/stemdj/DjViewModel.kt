@@ -89,7 +89,7 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
 
     private var playbackService = false  // PlaybackService running
     private var lastAnyPlaying = false
-    private var idleHidden = 0           // poll ticks paused while the app is hidden
+    private var idleHiddenSince = 0L     // elapsedRealtime when it went quiet in the background (0 = not)
 
     init {
         for (d in 0..1) NativeBridge.setKeylock(h, d, _state.value.decks[d].keylock)
@@ -132,12 +132,29 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
                 lastAnyPlaying = anyPlaying
-                // Paused in the background for a minute: close the audio output (battery).
-                // Play from the notification / headset opens it again.
-                idleHidden = if (!PlaybackControl.appVisible && !anyPlaying) idleHidden + 1 else 0
-                if (idleHidden == 30 * 60) NativeBridge.stop(h)
+                // Paused in the background for 10 s: close the audio output — a low-latency stream
+                // wakes the CPU every few ms even with silence. Play from the notification /
+                // headset opens it again (on screen it stays open, for an instant cue).
+                val hidden = !PlaybackControl.appVisible
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (hidden && !anyPlaying) {
+                    if (idleHiddenSince == 0L) idleHiddenSince = now
+                    else if (idleHiddenSince > 0L && now - idleHiddenSince > 10_000) {
+                        NativeBridge.stop(h)
+                        idleHiddenSince = -1L  // closed; until something plays or the app shows
+                    }
+                } else {
+                    idleHiddenSince = 0L
+                }
                 if (++tick % 30 == 0) NativeBridge.collectGarbage(h)
-                delay(33)
+                // ~30/s only for the screen; in the background just for the notification and SYNC.
+                delay(
+                    when {
+                        !hidden -> 33L
+                        anyPlaying -> 100L
+                        else -> 1_000L
+                    },
+                )
             }
         }
         // React to separation progress for whatever track each deck is waiting on.
