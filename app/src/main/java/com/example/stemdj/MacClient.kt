@@ -108,7 +108,10 @@ class MacClient(private val context: Context) {
      * Sends [uri] to the Mac, waits for BS-RoFormer SW and downloads the stems
      * (drums bass other vocals guitar piano .wav) into [outDir].
      */
-    suspend fun separate(uri: Uri, title: String, outDir: File, onJobId: (String) -> Unit = {}, onStage: (String, Float) -> Unit): String {
+    suspend fun separate(
+        uri: Uri, title: String, outDir: File, onJobId: (String) -> Unit = {}, karaoke: Boolean = false,
+        onStage: (String, Float) -> Unit,
+    ): String {
         val mac = pairedAddress() ?: throw IOException("還沒有配對 Mac（到「Mac」分頁配對）")
         // 1. upload
         onStage("上傳到 ${mac.name}", 0f)
@@ -154,7 +157,7 @@ class MacClient(private val context: Context) {
         }
 
         // 3. download
-        downloadStems(mac, id, stems, outDir, onStage)
+        if (!(karaoke && downloadKaraoke(mac, id, outDir, onStage))) downloadStems(mac, id, stems, outDir, onStage)
         return id
     }
 
@@ -174,12 +177,37 @@ class MacClient(private val context: Context) {
     }
 
     /** Downloads a song the Mac already separated (no upload). */
-    fun download(id: String, outDir: File, onStage: (String, Float) -> Unit) {
+    fun download(id: String, outDir: File, karaoke: Boolean = false, onStage: (String, Float) -> Unit) {
         val mac = pairedAddress() ?: throw IOException("還沒有配對 Mac（到「Mac」分頁配對）")
         val o = JSONObject(request(mac, "GET", "/jobs/$id"))
         if (o.optString("status") != "done") throw IOException("Mac 還沒分完這首")
+        if (karaoke && downloadKaraoke(mac, id, outDir, onStage)) return
         val a = o.getJSONArray("stems")
         downloadStems(mac, id, (0 until a.length()).map { a.getString(it) }, outDir, onStage)
+    }
+
+    /**
+     * The karaoke app's two files as MP3 (instrumental.mp3 = every stem but the
+     * vocals, vocals.mp3), a tenth of the six WAVs. False if this Mac's StemDJ
+     * is too old to make them (then download the stems).
+     */
+    private fun downloadKaraoke(mac: MacService, id: String, outDir: File, onStage: (String, Float) -> Unit): Boolean {
+        outDir.mkdirs()
+        for ((i, name) in listOf("instrumental", "vocals").withIndex()) {
+            onStage(if (i == 0) "下載伴奏（Mac 轉 MP3）" else "下載人聲", i / 2f)
+            val conn = open(mac, "GET", "/jobs/$id/karaoke/$name.mp3")
+            conn.readTimeout = 180_000  // the first request makes the MP3
+            val code = conn.responseCode
+            if (code == 404 && i == 0) { conn.disconnect(); return false }
+            if (code != 200) throw IOException("下載 $name 失敗（HTTP $code）")
+            val tmp = File(outDir, "$name.mp3.part")
+            conn.inputStream.use { input -> tmp.outputStream().use { input.copyTo(it, 256 * 1024) } }
+            conn.disconnect()
+            if (!tmp.renameTo(File(outDir, "$name.mp3"))) throw IOException("存不了 $name")
+        }
+        File(outDir, "mac_id").writeText(id)
+        onStage("完成", 1f)
+        return true
     }
 
     /** Asks the Mac to separate (again) a song in its library. */
