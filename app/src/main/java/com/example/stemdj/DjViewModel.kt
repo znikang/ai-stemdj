@@ -858,7 +858,10 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---------------------------------------------- lyrics timed on the phone
 
-    private val phoneLyrics by lazy { PhoneLyrics(getApplication()) }
+    // Whisper in its own process: leaving the screen ends it (WhisperProcess.kill), the decks play on.
+    private val phoneLyrics by lazy {
+        PhoneLyrics(getApplication()) { wav, lang, model -> WhisperProcess.transcribe(getApplication(), wav, lang, model) }
+    }
 
     /** Word timing from this recording: Whisper (whisper.cpp) on the vocals stem, or the original. */
     fun timeLyrics(deck: Int) {
@@ -922,7 +925,7 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
     fun onAppHidden() {
         if (whisperKeys.isEmpty()) return
         pausedLyrics += whisperKeys
-        NativeBridge.whisperCancel()
+        WhisperProcess.kill(getApplication())
     }
 
     /** The screen's onStart: timing set aside while away starts again. */

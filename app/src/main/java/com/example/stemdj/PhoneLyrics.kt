@@ -17,7 +17,11 @@ import java.net.URL
  *   4. no lyrics / wrong song: heard lines -> Genius -> LRCLIB
  *   5. still nothing: the recognised text itself
  */
-class PhoneLyrics(private val context: Context) {
+class PhoneLyrics(
+    private val context: Context,
+    /** Runs Whisper elsewhere (StemDJ: its own process, see WhisperProcess) -> its JSON; null = here. */
+    private val remote: ((wav: File, language: String?, model: File) -> String)? = null,
+) {
     private val dir = File(context.filesDir, "whisper").apply { mkdirs() }
     val modelFile = File(dir, MODEL)
     private var ctx = 0L
@@ -58,12 +62,14 @@ class PhoneLyrics(private val context: Context) {
 
     /** Whisper on a WAV (the vocals stem, or the mix). Blocking: background thread. */
     fun transcribe(wav: File, language: String?): List<HeardSegment> = synchronized(lock) {
-        if (ctx == 0L) {
-            ctx = NativeBridge.whisperInit(modelFile.path)
-            if (ctx == 0L) throw IOException("Whisper 模型載入失敗")
+        val json = remote?.invoke(wav, language, modelFile) ?: run {
+            if (ctx == 0L) {
+                ctx = NativeBridge.whisperInit(modelFile.path)
+                if (ctx == 0L) throw IOException("Whisper 模型載入失敗")
+            }
+            val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
+            NativeBridge.whisperTranscribeWav(ctx, wav.path, language, threads) ?: throw IOException("Whisper 聽寫失敗")
         }
-        val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
-        val json = NativeBridge.whisperTranscribeWav(ctx, wav.path, language, threads) ?: throw IOException("Whisper 聽寫失敗")
         val a = JSONArray(json)
         val special = Regex("<\\|[^|]*\\|>|\\[_[A-Z]+_?\\d*\\]")
         (0 until a.length()).mapNotNull { i ->
