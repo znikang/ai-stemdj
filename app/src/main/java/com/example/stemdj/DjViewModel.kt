@@ -921,15 +921,27 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
     /** Songs Whisper is timing now. */
     private val whisperKeys = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
-    /** The screen's onStop: a running Whisper stops (it is not run in the background). */
+    private var stopAway: kotlinx.coroutines.Job? = null
+
+    /**
+     * The screen's onStop: a running Whisper gets two more minutes (a short look at another
+     * app must not restart it), then it is stopped (not run on in the background).
+     */
     fun onAppHidden() {
         if (whisperKeys.isEmpty()) return
-        pausedLyrics += whisperKeys
-        WhisperProcess.kill(getApplication())
+        stopAway?.cancel()
+        stopAway = viewModelScope.launch {
+            kotlinx.coroutines.delay(120_000)
+            if (PlaybackControl.appVisible || whisperKeys.isEmpty()) return@launch
+            pausedLyrics += whisperKeys
+            WhisperProcess.kill(getApplication())
+        }
     }
 
-    /** The screen's onStart: timing set aside while away starts again. */
+    /** The screen's onStart: the stop is off; timing set aside while away starts again. */
     fun onAppShown() {
+        stopAway?.cancel()
+        stopAway = null
         if (pausedLyrics.isEmpty()) return
         val keys = pausedLyrics.toSet()
         pausedLyrics.clear()
