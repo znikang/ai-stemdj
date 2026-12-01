@@ -865,6 +865,13 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
         val d = _state.value.decks[deck]
         val key = d.key ?: return
         if (d.lyricsTiming) return
+        // Whisper keeps the CPU busy for minutes: only while the app is on screen.
+        if (!PlaybackControl.appVisible) {
+            pausedLyrics += key
+            forDecksWith(key) { it.copy(lyricsStatus = LYRICS_PAUSED) }
+            return
+        }
+        NativeBridge.whisperResetCancel()
         val engine = d.engine
         val vocals = if (!d.mixOnly && engine != null) repo.stemFiles(key, engine).getOrNull(3)?.takeIf { it.exists() } else null
         if (vocals == null && repo.sourceFile(key) == null && d.uri == null &&
@@ -872,6 +879,7 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
         val current = d.lyrics
         val tags = d.tags ?: SongTags(d.title.substringBeforeLast('.'), "", "", d.duration.toDouble())
         forDecksWith(key) { it.copy(lyricsTiming = true, lyricsStatus = "手機對歌詞時間中…") }
+        whisperKeys += key  // before the work starts: leaving the screen from now on stops it
         viewModelScope.launch(Dispatchers.IO) {
             var wav: StemRepository.Wav? = null
             val result = try {
@@ -879,11 +887,17 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
                 wav = if (vocals != null) repo.asWavs(listOf(vocals)).first() else repo.originalWav(key, d.uri)
                 phoneLyrics.make(wav!!.file, current, tags) { s -> forDecksWith(key) { it.copy(lyricsStatus = s) } }
             } catch (e: Exception) {
-                forDecksWith(key) { it.copy(lyricsStatus = "對時間失敗：${e.message ?: "錯誤"}") }
+                if (key !in pausedLyrics) forDecksWith(key) { it.copy(lyricsStatus = "對時間失敗：${e.message ?: "錯誤"}") }
                 null
             } finally {
+                whisperKeys -= key
                 wav?.done()
                 phoneLyrics.release()  // give the ~1 GB back
+            }
+            if (result != null) pausedLyrics -= key  // finished before the stop reached it
+            if (key in pausedLyrics) {  // stopped: the app left the screen; again when it is back
+                forDecksWith(key) { it.copy(lyricsTiming = false, lyricsStatus = LYRICS_PAUSED) }
+                return@launch
             }
             if (result != null) {
                 lyricsStore.save(key, result)
@@ -894,6 +908,31 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
                         else if (current != null) "" else "找不到歌詞，人聲也聽不出字")
                 }
             }
+        }
+    }
+
+    private val LYRICS_PAUSED = "回到 App 時再對歌詞時間"
+
+    /** Songs whose Whisper timing waits for the app to be on screen again. */
+    private val pausedLyrics = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    /** Songs Whisper is timing now. */
+    private val whisperKeys = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    /** The screen's onStop: a running Whisper stops (it is not run in the background). */
+    fun onAppHidden() {
+        if (whisperKeys.isEmpty()) return
+        pausedLyrics += whisperKeys
+        NativeBridge.whisperCancel()
+    }
+
+    /** The screen's onStart: timing set aside while away starts again. */
+    fun onAppShown() {
+        if (pausedLyrics.isEmpty()) return
+        val keys = pausedLyrics.toSet()
+        pausedLyrics.clear()
+        for (k in keys) {
+            val deck = _state.value.decks.indexOfFirst { it.key == k }
+            if (deck >= 0) timeLyrics(deck) else forDecksWith(k) { it.copy(lyricsStatus = "") }
         }
     }
 

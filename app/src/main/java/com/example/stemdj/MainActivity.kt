@@ -122,10 +122,12 @@ class MainActivity : ComponentActivity() {
         super.onStart()
         PlaybackControl.appVisible = true
         NativeBridge.start(native)
+        vm.onAppShown()
     }
 
     override fun onStop() {
         PlaybackControl.appVisible = false
+        vm.onAppHidden()
         if (vm.state.value.decks.none { it.playing }) NativeBridge.stop(native)
         super.onStop()
     }
