@@ -804,7 +804,7 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
             val tags = lyricsStore.loadTags(key) ?: readSongTags(getApplication(), uri, fileName).also { lyricsStore.saveTags(key, it) }
             updateDeckIf(deck, key) { it.copy(tags = tags, lyrics = null, lyricsStatus = "搜尋歌詞中…") }
             val status = try {
-                val hit = LyricsFinder.find(tags)  // LRCLIB, then Kugou
+                val hit = LrcLib.find(tags)
                 if (hit != null) {
                     val l = hit.toLyrics()
                     lyricsStore.save(key, l)
