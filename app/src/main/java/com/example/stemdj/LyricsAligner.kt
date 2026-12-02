@@ -107,6 +107,56 @@ object LyricsAligner {
         }
     }
 
+    /** Per line: its earliest unit time, null when none. */
+    private fun heardLineStart(unitLine: List<Int>, matched: Array<Double?>, count: Int): Array<Double?> {
+        val out = arrayOfNulls<Double>(count)
+        for (k in unitLine.indices) {
+            val t = matched[k] ?: continue
+            val li = unitLine[k]
+            if (out[li] == null || t < out[li]!!) out[li] = t
+        }
+        return out
+    }
+
+    /**
+     * Line starts from the LRC: each line at its LRC time plus the offset the heard
+     * lines around it agree on (localOffsets), not at its own heard start. When the
+     * LRC fits the recording its times are better than any one recognised line
+     * (a misheard first word, a stray match pulls a line 1-2 s off); a stretch the
+     * recording shifts as a whole (a live solo, an LRC that drifts) still moves,
+     * because several neighbours agree on it. Each line's units move with it.
+     */
+    private fun snapToLrc(unitLine: List<Int>, times: Array<Double?>, lrcTimes: List<Long>, count: Int, heardStart: Array<Double?>) {
+        val off = Array(count) { li -> heardStart[li]?.minus(lrcTimes[li] / 1000.0) }
+        if (off.count { it != null } < 3) return
+        val local = localOffsets(off)
+        // heard lines: what their neighbours agree on; unheard: a neighbour's (fillOffsets
+        // keeps them on their side of a solo)
+        val smooth = fillOffsets(Array(count) { if (off[it] != null) local[it] else null }, lrcTimes)
+        val target = DoubleArray(count) { lrcTimes[it] / 1000.0 + smooth[it] }
+        val first = IntArray(count) { -1 }
+        for (k in unitLine.indices) if (first[unitLine[k]] < 0) first[unitLine[k]] = k
+        for (li in 0 until count) {
+            val f = first[li]
+            if (f < 0) continue
+            val delta = target[li] - times[f]!!
+            for (k in unitLine.indices) if (unitLine[k] == li) times[k] = times[k]!! + delta
+        }
+        // A line must end before the next one starts: squeeze its tail.
+        for (li in 0 until count) {
+            val nextStart = (li + 1 until count).firstOrNull { first[it] >= 0 }?.let { target[it] } ?: continue
+            val idx = unitLine.indices.filter { unitLine[it] == li }
+            if (idx.isEmpty()) continue
+            val start = times[idx.first()]!!
+            val end = times[idx.last()]!!
+            val room = nextStart - 0.1 - start
+            if (end - start > room && room > 0) {
+                val scale = room / (end - start)
+                for (k in idx) times[k] = start + (times[k]!! - start) * scale
+            }
+        }
+    }
+
     fun align(lines: List<String>, lrcTimes: List<Long>?, heard: List<HeardWord>): Result {
         data class LU(val disp: String, val key: String, val line: Int)
         data class HU(val key: String, val t: Double, val d: Double)
@@ -252,6 +302,13 @@ object LyricsAligner {
             }
         }
         for (k in 1 until n) if (times[k]!! < times[k - 1]!!) times[k] = times[k - 1]
+        if (hasLrc) {
+            // Each line's start as placed (its leading unheard units filled in), for the
+            // lines that were heard at all; unheard ones get a neighbour's offset.
+            val start = heardLineStart(lu.map { it.line }, times, lines.size)
+            for (li in start.indices) if (li !in matchedLines) start[li] = null
+            snapToLrc(lu.map { it.line }, times, lrcTimes!!, lines.size, start)
+        }
 
         val out = mutableListOf<AlignedLine>()
         for ((li, text) in lines.withIndex()) {
