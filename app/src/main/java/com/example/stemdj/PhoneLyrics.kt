@@ -32,6 +32,8 @@ class PhoneLyrics(
         fun download(onProgress: (Float) -> Unit)
         fun transcribe(wav: File, language: String?): String
         fun release()
+        /** How far a running transcribe is, 0..100, or -1 when it can't tell. */
+        fun progress(): Int = -1
     }
 
     /** How much of the lyrics the last make() matched to what was heard (0..1), and the seconds it listened. */
@@ -150,9 +152,28 @@ class PhoneLyrics(
             lines = if (parsed.isNotEmpty()) parsed.map { it.text } else hit?.plain?.lines()?.map { it.trim() }?.filter { it.isNotEmpty() }.orEmpty()
             times = if (parsed.isNotEmpty()) parsed.map { it.timeMs } else null
         }
-        status("${asr?.label ?: "Whisper"} 聽寫人聲中…")
+        val label = asr?.label ?: "Whisper"
+        status("$label 聽寫人聲中…")
         val t0 = android.os.SystemClock.elapsedRealtime()
-        val heard = transcribe(wav, LyricsAligner.language(lines.joinToString(" ")))
+        // Its percentage while it listens (Whisper here or the Asr; not across processes).
+        val listening = java.util.concurrent.atomic.AtomicBoolean(true)
+        val ticker = Thread({
+            var last = -1
+            while (listening.get()) {
+                val p = asr?.progress() ?: if (remote == null) NativeBridge.whisperProgress() else -1
+                if (p in 0..100 && p != last) {
+                    last = p
+                    status("$label 聽寫人聲中 $p%")
+                }
+                try { Thread.sleep(1000) } catch (_: InterruptedException) { break }
+            }
+        }, "LyricsProgress").apply { isDaemon = true; start() }
+        val heard = try {
+            transcribe(wav, LyricsAligner.language(lines.joinToString(" ")))
+        } finally {
+            listening.set(false)
+            ticker.interrupt()
+        }
         lastListenSeconds = (android.os.SystemClock.elapsedRealtime() - t0) / 1000.0
         val heardText = heard.joinToString(" ") { it.text }
         // Lyrics whose words were never sung: wrong song. Try heard lines on Genius.

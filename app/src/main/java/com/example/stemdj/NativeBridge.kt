@@ -83,5 +83,7 @@ object NativeBridge {
     external fun whisperCancel()
     /** Lets transcriptions run again after whisperCancel(). */
     external fun whisperResetCancel()
+    /** How far the running transcription is, 0..100. */
+    external fun whisperProgress(): Int
     external fun whisperTranscribeWav(ctx: Long, wavPath: String, language: String?, threads: Int): String?
 }

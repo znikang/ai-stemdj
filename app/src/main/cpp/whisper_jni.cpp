@@ -69,6 +69,10 @@ static std::atomic<bool> gAbort{false};
 FN(void, whisperCancel)(JNIEnv*, jobject) { gAbort.store(true); }
 FN(void, whisperResetCancel)(JNIEnv*, jobject) { gAbort.store(false); }
 
+// Progress of the running transcription, 0..100 (whisper.cpp's progress callback).
+static std::atomic<int> gProgress{0};
+FN(jint, whisperProgress)(JNIEnv*, jobject) { return gProgress.load(); }
+
 // Transcribes a WAV (any rate / channels) -> JSON:
 //   [{"text": "...", "words": [{"w": "...", "s": sec, "e": sec}, ...]}, ...]
 // "words" are Whisper's tokens with their times (merged into words for Latin
@@ -94,6 +98,9 @@ FN(jstring, whisperTranscribeWav)(JNIEnv* env, jobject, jlong h, jstring jwav, j
     p.abort_callback_user_data = nullptr;
     p.encoder_begin_callback = [](whisper_context*, whisper_state*, void*) -> bool { return !gAbort.load(); };
     p.encoder_begin_callback_user_data = nullptr;
+    gProgress.store(0);
+    p.progress_callback = [](whisper_context*, whisper_state*, int progress, void*) { gProgress.store(progress); };
+    p.progress_callback_user_data = nullptr;
     p.n_threads = std::max(1, static_cast<int>(threads));
     p.language = lang.empty() ? "auto" : lang.c_str();
     p.detect_language = false;
