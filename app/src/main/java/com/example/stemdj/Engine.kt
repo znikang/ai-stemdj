@@ -76,7 +76,7 @@ object Settings {
     }
     fun setExportFormat(c: Context, f: ExportFormat) = prefs(c).edit().putString("exportFormat", f.name).apply()
 
-    /** After separating on the phone, time the lyrics to the vocals (Whisper). */
+    /** After separating on the phone, time the lyrics to the vocals (SenseVoice). */
     fun autoLyrics(c: Context): Boolean = prefs(c).getBoolean("autoLyrics", true)
 
     fun setAutoLyrics(c: Context, v: Boolean) = prefs(c).edit().putBoolean("autoLyrics", v).apply()

@@ -82,29 +82,6 @@ target_include_directories(mp3lame
 target_compile_definitions(mp3lame PRIVATE HAVE_CONFIG_H)
 target_compile_options(mp3lame PRIVATE -O2 -w)
 
-# ---------------------------------------------------------------- whisper.cpp (MIT)
-# Word-timed lyrics on the phone. CPU only (ggml, NEON + OpenMP), pinned tag.
-set(WHISPER_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-set(WHISPER_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-set(WHISPER_BUILD_SERVER OFF CACHE BOOL "" FORCE)
-set(WHISPER_SDL2 OFF CACHE BOOL "" FORCE)
-set(WHISPER_CURL OFF CACHE BOOL "" FORCE)
-set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
-set(GGML_BACKEND_DL OFF CACHE BOOL "" FORCE)
-set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
-# whisper-abort.patch: the stop (whisperCancel) is checked between graph nodes, not
-# only after a whole 30 s encoder pass (up to a minute on a phone's CPU).
-set(WHISPER_PATCH ${CMAKE_CURRENT_SOURCE_DIR}/whisper-abort.patch)
-FetchContent_Declare(
-    whisper
-    GIT_REPOSITORY https://github.com/ggml-org/whisper.cpp.git
-    GIT_TAG        v1.7.5
-    GIT_SHALLOW    TRUE
-    PATCH_COMMAND  sh -c "git apply --reverse --check '${WHISPER_PATCH}' 2>/dev/null || git apply '${WHISPER_PATCH}'"
-    UPDATE_DISCONNECTED TRUE
-)
-FetchContent_MakeAvailable(whisper)
-
 # ---------------------------------------------------------------- our code
 set(CORE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../../../../Core)
 
@@ -119,11 +96,12 @@ add_library(stemdj SHARED
     AudioPlayer.cpp
     jni_bridge.cpp
     mp3_jni.cpp
-    whisper_jni.cpp)
+    sensevoice.cpp    # SenseVoice-Small (lyrics timing): fbank + CTC around ONNX Runtime
+    sensevoice_jni.cpp)
 
 target_include_directories(stemdj PRIVATE ${CORE_DIR})
 target_compile_options(stemdj PRIVATE -Wall -Wextra -O2 -fopenmp)
-target_link_libraries(stemdj mp3lame demucs demucs_onnx whisper ${ORT_LIB} oboe::oboe log android)
+target_link_libraries(stemdj mp3lame demucs demucs_onnx ${ORT_LIB} oboe::oboe log android)
 # Android 15+ devices may use 16 KB memory pages: align our library's LOAD
 # segments to 16 KB (NDK r27 defaults to 4 KB). The prebuilt ORT/QNN/Oboe
 # libraries already are.

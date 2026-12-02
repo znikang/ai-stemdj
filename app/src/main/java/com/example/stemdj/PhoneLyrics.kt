@@ -4,14 +4,12 @@ import android.content.Context
 import org.json.JSONArray
 import java.io.File
 import java.io.IOException
-import java.net.HttpURLConnection
-import java.net.URL
 
 /**
- * Word-timed lyrics on the phone (whisper.cpp on the CPU), the same steps as the
+ * Word-timed lyrics on the phone (SenseVoice on the CPU), the same steps as the
  * Mac / iPhone apps:
  *   1. LRCLIB lyrics (already found, or by the song's tags)
- *   2. Whisper listens to the separated vocals -> words with times
+ *   2. the recognizer listens to the separated vocals -> words with times
  *   3. the lyric text is aligned to what was heard -> per-word timing that
  *      fits this recording (live / edited versions too)
  *   4. no lyrics / wrong song: heard lines -> Genius -> LRCLIB
@@ -19,12 +17,10 @@ import java.net.URL
  */
 class PhoneLyrics(
     private val context: Context,
-    /** Runs Whisper elsewhere (StemDJ: its own process, see WhisperProcess) -> its JSON; null = here. */
-    private val remote: ((wav: File, language: String?, model: File) -> String)? = null,
-    /** Another recognizer instead of the built-in Whisper (the karaoke app's model choice). */
-    private val asr: Asr? = null,
+    /** The recognizer (StemDJ: SenseVoice in its own process, see SenseVoiceProcess). */
+    private val asr: Asr,
 ) {
-    /** A speech recognizer giving Whisper's JSON (see whisper_jni.cpp). */
+    /** A speech recognizer giving JSON [{"text", "words": [{"w", "s", "e"}]}] (see sensevoice_jni.cpp). */
     interface Asr {
         val label: String
         val sizeMb: Int
@@ -42,54 +38,11 @@ class PhoneLyrics(
     var lastListenSeconds = 0.0
         private set
 
-    private val dir = File(context.filesDir, "whisper").apply { mkdirs() }
-    val modelFile = File(dir, MODEL)
-    private var ctx = 0L
     private val lock = Any()
 
-    val modelReady get() = modelFile.length() > 100_000_000
-
-    /** ~550 MB on first use. */
-    fun downloadModel(onProgress: (Float) -> Unit) {
-        if (modelReady) return
-        val tmp = File(dir, "$MODEL.part")
-        val c = URL(MODEL_URL).openConnection() as HttpURLConnection
-        c.connectTimeout = 15_000
-        c.readTimeout = 60_000
-        c.instanceFollowRedirects = true
-        try {
-            if (c.responseCode != 200) throw IOException("下載 Whisper 模型失敗（HTTP ${c.responseCode}）")
-            val total = c.contentLengthLong
-            c.inputStream.use { input ->
-                tmp.outputStream().use { out ->
-                    val buf = ByteArray(256 * 1024)
-                    var got = 0L
-                    var last = 0L
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n < 0) break
-                        out.write(buf, 0, n)
-                        got += n
-                        if (total > 0 && got - last > 4_000_000) { last = got; onProgress(got.toFloat() / total) }
-                    }
-                }
-            }
-        } finally {
-            c.disconnect()
-        }
-        if (!tmp.renameTo(modelFile)) throw IOException("存不了 Whisper 模型")
-    }
-
-    /** Whisper on a WAV (the vocals stem, or the mix). Blocking: background thread. */
+    /** The recognizer on a WAV (the vocals stem, or the mix). Blocking: background thread. */
     fun transcribe(wav: File, language: String?): List<HeardSegment> = synchronized(lock) {
-        val json = asr?.transcribe(wav, language) ?: remote?.invoke(wav, language, modelFile) ?: run {
-            if (ctx == 0L) {
-                ctx = NativeBridge.whisperInit(modelFile.path)
-                if (ctx == 0L) throw IOException("Whisper 模型載入失敗")
-            }
-            val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
-            NativeBridge.whisperTranscribeWav(ctx, wav.path, language, threads) ?: throw IOException("Whisper 聽寫失敗")
-        }
+        val json = asr.transcribe(wav, language)
         val a = JSONArray(json)
         val special = Regex("<\\|[^|]*\\|>|\\[_[A-Z]+_?\\d*\\]")
         (0 until a.length()).mapNotNull { i ->
@@ -116,12 +69,8 @@ class PhoneLyrics(
         }
     }
 
-    /** Frees the model (~1 GB). */
-    fun release() = synchronized(lock) {
-        asr?.release()
-        if (ctx != 0L) NativeBridge.whisperFree(ctx)
-        ctx = 0L
-    }
+    /** Frees the model. */
+    fun release() = synchronized(lock) { asr.release() }
 
     /**
      * Lyrics for `wav` with word timing, or null. `current`: lyrics already on the
@@ -130,14 +79,9 @@ class PhoneLyrics(
     fun make(wav: File, current: SongLyrics?, tags: SongTags, status: (String) -> Unit): SongLyrics? {
         lastMatched = 0.0
         lastListenSeconds = 0.0
-        if (asr != null) {
-            if (!asr.ready) {
-                status("第一次使用：下載 ${asr.label} 模型（約 ${asr.sizeMb} MB）")
-                asr.download { p -> status("下載 ${asr.label} 模型 ${(p * 100).toInt()}%") }
-            }
-        } else if (!modelReady) {
-            status("第一次使用：下載 Whisper 模型（約 550 MB）")
-            downloadModel { p -> status("下載 Whisper 模型 ${(p * 100).toInt()}%") }
+        if (!asr.ready) {
+            status("第一次使用：下載 ${asr.label} 模型（約 ${asr.sizeMb} MB）")
+            asr.download { p -> status("下載 ${asr.label} 模型 ${(p * 100).toInt()}%") }
         }
         var hit: LrcLib.Hit? = null
         var lines: List<String>
@@ -152,15 +96,15 @@ class PhoneLyrics(
             lines = if (parsed.isNotEmpty()) parsed.map { it.text } else hit?.plain?.lines()?.map { it.trim() }?.filter { it.isNotEmpty() }.orEmpty()
             times = if (parsed.isNotEmpty()) parsed.map { it.timeMs } else null
         }
-        val label = asr?.label ?: "Whisper"
+        val label = asr.label
         status("$label 聽寫人聲中…")
         val t0 = android.os.SystemClock.elapsedRealtime()
-        // Its percentage while it listens (Whisper here or the Asr; not across processes).
+        // Its percentage while it listens (when the recognizer can tell; not across processes).
         val listening = java.util.concurrent.atomic.AtomicBoolean(true)
         val ticker = Thread({
             var last = -1
             while (listening.get()) {
-                val p = asr?.progress() ?: if (remote == null) NativeBridge.whisperProgress() else -1
+                val p = asr.progress()
                 if (p in 0..100 && p != last) {
                     last = p
                     status("$label 聽寫人聲中 $p%")
@@ -219,10 +163,5 @@ class PhoneLyrics(
         fun text(h: LrcLib.Hit) = h.synced?.let { LrcParser.parse(it).joinToString(" ") { l -> l.text } } ?: h.plain.orEmpty()
         return LrcLib.rank(hits, duration).map { it to LyricsAligner.similarity(heardText, text(it)) }
             .maxByOrNull { it.second }?.takeIf { it.second >= 0.35 }?.first
-    }
-
-    companion object {
-        private const val MODEL = "ggml-large-v3-turbo-q5_0.bin"
-        private const val MODEL_URL = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/$MODEL"
     }
 }

@@ -75,15 +75,12 @@ object NativeBridge {
     external fun mp3Finish(enc: Long): ByteArray
     external fun mp3Close(enc: Long)
 
-    // whisper.cpp: word-timed lyrics on the phone (whisper_jni.cpp)
-    external fun whisperInit(modelPath: String): Long
-    external fun whisperFree(ctx: Long)
-    /** JSON [{"text", "words": [{"w", "s", "e"}]}] or null. Slow: background thread. */
-    /** Stops a whisperTranscribeWav running on another thread, or the next one (it returns null), until reset. */
-    external fun whisperCancel()
-    /** Lets transcriptions run again after whisperCancel(). */
-    external fun whisperResetCancel()
+    // SenseVoice-Small: word-timed lyrics on the phone (sensevoice_jni.cpp)
+    external fun senseVoiceInit(modelPath: String, tokensPath: String, threads: Int): Long
+    external fun senseVoiceFree(handle: Long)
+    external fun senseVoiceCancel()
     /** How far the running transcription is, 0..100. */
-    external fun whisperProgress(): Int
-    external fun whisperTranscribeWav(ctx: Long, wavPath: String, language: String?, threads: Int): String?
+    external fun senseVoiceProgress(): Int
+    /** UTF-8 JSON [{"text", "words": [{"w", "s", "e"}]}], null on failure. Background thread. */
+    external fun senseVoiceTranscribeWav(handle: Long, wavPath: String, language: String?): ByteArray?
 }

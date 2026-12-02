@@ -19,8 +19,12 @@ class StemDJApp : Application() {
         if (isMainProcess()) Thread { removeDroppedModels() }.start()
     }
 
-    /** htdemucs_6s was dropped: free its model copy and the stems it made (~120 MB + per song). */
+    /**
+     * htdemucs_6s was dropped: free its model copy and the stems it made (~120 MB + per
+     * song). Whisper was replaced by SenseVoice: free its model (~550 MB).
+     */
     private fun removeDroppedModels() {
+        runCatching { SenseVoice.removeWhisper(this) }
         runCatching {
             java.io.File(filesDir, "models").listFiles { f -> f.name.startsWith("htdemucs_6s") }?.forEach { it.delete() }
             java.io.File(filesDir, "stems").listFiles()?.forEach { song ->

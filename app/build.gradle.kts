@@ -141,6 +141,7 @@ android {
 
 dependencies {
     implementation("com.google.oboe:oboe:1.9.3")
+    implementation("org.apache.commons:commons-compress:1.27.1")  // SenseVoice download (.tar.bz2)
     ortNative("com.microsoft.onnxruntime:onnxruntime-android:$ortVersion@aar")
     ortNative("com.qualcomm.qti:onnxruntime-android-qnn:$qnnPluginVersion@aar")
     ortNative("com.qualcomm.qti:qnn-runtime:$qnnVersion@aar")

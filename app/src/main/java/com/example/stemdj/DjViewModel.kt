@@ -54,7 +54,7 @@ data class DeckUi(
     val mixOnly: Boolean = false,
     val sepRunning: Boolean = false,  // separation of this song in progress (mixOnly)
     val stemsReady: Boolean = false,  // separated while the original played: tap to switch
-    val lyricsTiming: Boolean = false, // Whisper on the phone is timing the lyrics
+    val lyricsTiming: Boolean = false, // SenseVoice on the phone is timing the lyrics
     val tags: SongTags? = null,       // title/artist used for the lyrics search
     val lyrics: SongLyrics? = null,
     val lyricsStatus: String = "",    // "搜尋歌詞中…", "找不到歌詞", errors; "" when lyrics are shown
@@ -858,23 +858,20 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---------------------------------------------- lyrics timed on the phone
 
-    // Whisper in its own process: leaving the screen ends it (WhisperProcess.kill), the decks play on.
-    private val phoneLyrics by lazy {
-        PhoneLyrics(getApplication(), remote = { wav, lang, model -> WhisperProcess.transcribe(getApplication(), wav, lang, model) })
-    }
+    // SenseVoice in its own process: leaving the screen ends it (SenseVoiceProcess.kill), the decks play on.
+    private val phoneLyrics by lazy { PhoneLyrics(getApplication(), SenseVoice.asr(getApplication())) }
 
-    /** Word timing from this recording: Whisper (whisper.cpp) on the vocals stem, or the original. */
+    /** Word timing from this recording: SenseVoice on the vocals stem, or the original. */
     fun timeLyrics(deck: Int) {
         val d = _state.value.decks[deck]
         val key = d.key ?: return
         if (d.lyricsTiming) return
-        // Whisper keeps the CPU busy for minutes: only while the app is on screen.
+        // Listening keeps the CPU busy: only while the app is on screen.
         if (!PlaybackControl.appVisible) {
             pausedLyrics += key
             forDecksWith(key) { it.copy(lyricsStatus = LYRICS_PAUSED) }
             return
         }
-        NativeBridge.whisperResetCancel()
         val engine = d.engine
         val vocals = if (!d.mixOnly && engine != null) repo.stemFiles(key, engine).getOrNull(3)?.takeIf { it.exists() } else null
         if (vocals == null && repo.sourceFile(key) == null && d.uri == null &&
@@ -882,20 +879,20 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
         val current = d.lyrics
         val tags = d.tags ?: SongTags(d.title.substringBeforeLast('.'), "", "", d.duration.toDouble())
         forDecksWith(key) { it.copy(lyricsTiming = true, lyricsStatus = "手機對歌詞時間中…") }
-        whisperKeys += key  // before the work starts: leaving the screen from now on stops it
+        listenKeys += key  // before the work starts: leaving the screen from now on stops it
         viewModelScope.launch(Dispatchers.IO) {
             var wav: StemRepository.Wav? = null
             val result = try {
-                // The vocals (or the original) as a WAV for whisper.cpp: decoded for this, deleted after.
+                // The vocals (or the original) as a WAV for the recognizer: decoded for this, deleted after.
                 wav = if (vocals != null) repo.asWavs(listOf(vocals)).first() else repo.originalWav(key, d.uri)
                 phoneLyrics.make(wav!!.file, current, tags) { s -> forDecksWith(key) { it.copy(lyricsStatus = s) } }
             } catch (e: Exception) {
                 if (key !in pausedLyrics) forDecksWith(key) { it.copy(lyricsStatus = "對時間失敗：${e.message ?: "錯誤"}") }
                 null
             } finally {
-                whisperKeys -= key
+                listenKeys -= key
                 wav?.done()
-                phoneLyrics.release()  // give the ~1 GB back
+                phoneLyrics.release()
             }
             if (result != null) pausedLyrics -= key  // finished before the stop reached it
             if (key in pausedLyrics) {  // stopped: the app left the screen; again when it is back
@@ -916,25 +913,25 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
 
     private val LYRICS_PAUSED = "回到 App 時再對歌詞時間"
 
-    /** Songs whose Whisper timing waits for the app to be on screen again. */
+    /** Songs whose lyrics timing waits for the app to be on screen again. */
     private val pausedLyrics = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
-    /** Songs Whisper is timing now. */
-    private val whisperKeys = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    /** Songs being timed now. */
+    private val listenKeys = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
     private var stopAway: kotlinx.coroutines.Job? = null
 
     /**
-     * The screen's onStop: a running Whisper gets two more minutes (a short look at another
+     * The screen's onStop: a running transcription gets two more minutes (a short look at another
      * app must not restart it), then it is stopped (not run on in the background).
      */
     fun onAppHidden() {
-        if (whisperKeys.isEmpty()) return
+        if (listenKeys.isEmpty()) return
         stopAway?.cancel()
         stopAway = viewModelScope.launch {
             kotlinx.coroutines.delay(120_000)
-            if (PlaybackControl.appVisible || whisperKeys.isEmpty()) return@launch
-            pausedLyrics += whisperKeys
-            WhisperProcess.kill(getApplication())
+            if (PlaybackControl.appVisible || listenKeys.isEmpty()) return@launch
+            pausedLyrics += listenKeys
+            SenseVoiceProcess.kill(getApplication())
         }
     }
 

@@ -40,12 +40,12 @@
             android:exported="false"
             android:process=":npuprobe" />
 
-        <!-- Whisper (lyrics timing) in its own process: ended when the app leaves the
+        <!-- SenseVoice (lyrics timing) in its own process: ended when the app leaves the
              screen, which stops it at once (the decks keep playing). -->
         <service
-            android:name=".WhisperService"
+            android:name=".SenseVoiceService"
             android:exported="false"
-            android:process=":whisper" />
+            android:process=":asr" />
 
         <service
             android:name=".SeparationService"
