@@ -26,7 +26,7 @@ for i in $(seq 1 100); do
   if ! adb shell pidof $PKG >/dev/null; then
     result=PROCESS_GONE; break
   fi
-  if adb logcat -d -s StemDJ | grep -q "loadStems: deck 0"; then
+  if adb logcat -d -s StemDJ | grep -qE "loadStems(Pcm)?: deck 0"; then
     result=OK; break
   fi
   echo "[$((i*10))s] $(adb logcat -d -s StemDJ | tail -1)"
