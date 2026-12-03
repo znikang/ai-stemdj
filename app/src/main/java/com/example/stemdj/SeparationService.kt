@@ -128,7 +128,6 @@ class SeparationService : Service() {
         val wakeLock = (getSystemService(POWER_SERVICE) as PowerManager)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "StemDJ:separation")
         wakeLock.acquire(60 * 60 * 1000L) // safety timeout: 1 h
-        val inputWav = File(cacheDir, "${job.songKey}-input.wav")
         val t0 = SystemClock.elapsedRealtime()
 
         fun report(stage: String, p: Float) {
@@ -156,28 +155,44 @@ class SeparationService : Service() {
                 else -> "分軌中 · CPU（NPU 無法使用）"
             }
 
-            // The kept copy of the picked file if there is one (the picked Uri may be gone).
+            // Straight from the picked file (an older version's kept copy if there is one),
+            // decoded into memory: no copy, no WAV.
             val input = repo.sourceFile(job.songKey)?.let(android.net.Uri::fromFile) ?: job.uri
-            AudioDecoder.decodeToWav(this, input, inputWav, { cancelRequested.get() }) { p ->
+            val stems = AudioDecoder.decodeToPcm(this, input, { cancelRequested.get() }) { p ->
                 report("解碼", 0.05f * p)
-            }
-            if (cancelRequested.get()) throw CancellationException()
-
-            val outDir = repo.stemDir(job.songKey, job.engine).apply { mkdirs() }
-            val err = NativeBridge.separate(app.native, job.engine.id, inputWav.path, outDir.path, ProgressListener { p ->
-                report(separatingLabel, 0.05f + 0.95f * p)
-            })
-            when (err) {
-                null -> {
-                    // Kept as AAC: the stems just written are encoded and the WAVs deleted — before it
-                    // counts as done, so nothing reads a WAV that is about to go.
-                    report("壓縮存檔", 1f)
-                    runCatching { repo.compress(job.songKey) }
-                    SeparationStatus.set(job.key, SepState.Done((SystemClock.elapsedRealtime() - t0) / 1000f, engineInfo))
+            }.use { pcm ->
+                if (cancelRequested.get()) throw CancellationException()
+                val hs = NativeBridge.separatePcm(app.native, job.engine.id, pcm.handle, ProgressListener { p ->
+                    report(separatingLabel, 0.05f + 0.9f * p)
+                })
+                hs?.map { Pcm(it) } ?: when (val err = NativeBridge.lastError(app.native) ?: "分軌失敗") {
+                    "cancelled" -> throw CancellationException()
+                    "out of memory" -> error("記憶體不足")
+                    else -> error(err)
                 }
-                "cancelled" -> SeparationStatus.set(job.key, SepState.Failed("已取消"))
-                else -> SeparationStatus.set(job.key, SepState.Failed(err))
             }
+            try {
+                // Each stem straight from memory to AAC (written aside, then renamed: a half-written
+                // file never looks like a finished separation).
+                val outDir = repo.stemDir(job.songKey, job.engine).apply { mkdirs() }
+                for ((i, s) in stems.withIndex()) {
+                    if (cancelRequested.get()) throw CancellationException()
+                    report("壓縮存檔", 0.95f + 0.05f * i / stems.size)
+                    val name = StemRepository.STEM_NAMES[i]
+                    val tmp = File(outDir, "$name.m4a.part")
+                    AacFile.encodePcm(s, tmp, StemRepository.BITRATE)
+                    // Older formats of this stem go (stemFiles would pick them first).
+                    for (ext in listOf("wav", "mp3")) File(outDir, "$name.$ext").delete()
+                    val dst = File(outDir, "$name.m4a")
+                    dst.delete()
+                    if (!tmp.renameTo(dst)) error("存不了 $name")
+                    s.close()
+                }
+            } finally {
+                stems.forEach { it.close() }
+                repo.stemDir(job.songKey, job.engine).listFiles()?.forEach { if (it.name.endsWith(".part")) it.delete() }
+            }
+            SeparationStatus.set(job.key, SepState.Done((SystemClock.elapsedRealtime() - t0) / 1000f, engineInfo))
         } catch (e: CancellationException) {
             SeparationStatus.set(job.key, SepState.Failed("已取消"))
         } catch (e: Exception) {
@@ -185,7 +200,6 @@ class SeparationService : Service() {
         } finally {
             currentKey = null
             CrashReporter.clearBreadcrumb(this)
-            inputWav.delete()
             if (wakeLock.isHeld) wakeLock.release()
             finishOne()
         }

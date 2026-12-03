@@ -83,4 +83,24 @@ object NativeBridge {
     external fun senseVoiceProgress(): Int
     /** UTF-8 JSON [{"text", "words": [{"w", "s", "e"}]}], null on failure. Background thread. */
     external fun senseVoiceTranscribeWav(handle: Long, wavPath: String, language: String?): ByteArray?
+
+    // --- decoded audio in native memory (pcm_jni.cpp): no temp WAVs ---
+    external fun pcmNew(): Long
+    external fun pcmFree(pcm: Long)
+    external fun pcmReserve(pcm: Long, frames: Long)
+    /** Decoder output ([bytes] at [offset] of a direct buffer) appended. False: out of memory. */
+    external fun pcmAppend(pcm: Long, buf: java.nio.ByteBuffer, offset: Int, bytes: Int, rate: Int, channels: Int, isFloat: Boolean): Boolean
+    external fun pcmFrames(pcm: Long): Long
+    external fun pcmRate(pcm: Long): Int
+    /** Frames [from, from + count) as 16-bit stereo into a direct buffer. @return frames copied. */
+    external fun pcmRead(pcm: Long, from: Long, count: Int, dst: java.nio.ByteBuffer): Int
+    /** A small 16 kHz mono WAV for the lyrics recognizer. Null or an error. */
+    external fun pcmWriteWav16kMono(pcm: Long, path: String): String?
+    /** A deck from memory: one Pcm per stem (copied). Null or an error. */
+    external fun loadStemsPcm(handle: Long, deck: Int, pcms: LongArray): String?
+    /** The song in memory -> its stems as new Pcms (the caller's). Null: see lastError. */
+    external fun separatePcm(handle: Long, engine: Int, pcm: Long, listener: ProgressListener?): LongArray?
+    external fun lastError(handle: Long): String?
+    /** Beats of audio in memory: [downbeat, bpm, beats...] or null. */
+    external fun analyzeBeatsPcm(pcm: Long): DoubleArray?
 }

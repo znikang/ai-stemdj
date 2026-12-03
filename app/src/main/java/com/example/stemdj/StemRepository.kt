@@ -142,7 +142,35 @@ class StemRepository(private val context: Context) {
         results.map { it.getOrThrow() }
     }
 
-    /** The picked file kept with the song (source.<ext>), if any. */
+    /** [files] decoded into memory (no WAVs), all at once. Close them when done. Blocking. */
+    suspend fun asPcms(files: List<File>): List<Pcm> = coroutineScope {
+        val jobs = files.map { f -> async(Dispatchers.Default) { runCatching { AudioDecoder.decodeToPcm(context, f) } } }
+        val results = jobs.awaitAll()
+        results.firstOrNull { it.isFailure }?.let { failed ->
+            results.forEach { r -> r.getOrNull()?.close() }
+            throw failed.exceptionOrNull()!!
+        }
+        results.map { it.getOrThrow() }
+    }
+
+    /**
+     * The original decoded into memory, straight from the picked file (no copy is kept):
+     * an older version's mix.wav or source.<ext> if the song has one. Blocking.
+     */
+    fun originalPcm(key: String, uri: Uri?, onProgress: (Float) -> Unit = {}): Pcm? {
+        val from = File(songDir(key), "mix.wav").takeIf { it.length() > 1024 }?.let(Uri::fromFile)
+            ?: sourceFile(key)?.let(Uri::fromFile) ?: uri ?: return null
+        return AudioDecoder.decodeToPcm(context, from, onProgress = onProgress)
+    }
+
+    /** A small 16 kHz mono WAV of [pcm] in the cache, for the lyrics recognizer. */
+    fun lyricsWav(pcm: Pcm): Wav {
+        val out = tempWav("lyrics")
+        NativeBridge.pcmWriteWav16kMono(pcm.handle, out.path)?.let { out.delete(); error(it) }
+        return Wav(out, temp = true)
+    }
+
+    /** The picked file kept with the song by older versions (source.<ext>), if any. */
     fun sourceFile(key: String): File? =
         songDir(key).listFiles { f -> f.isFile && f.name.startsWith("source.") && !f.name.endsWith(".part") }?.firstOrNull()
 

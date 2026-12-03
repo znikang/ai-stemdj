@@ -13,7 +13,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 /**
- * A 16-bit PCM WAV -> AAC-LC in an .m4a, with Android's own encoder
+ * A 16-bit PCM WAV, or audio in native memory (Pcm), -> AAC-LC in an .m4a, with Android's own encoder
  * (MediaCodec + MediaMuxer): how songs are kept on the phone. Shared with the
  * karaoke app (scripts/sync_core.sh there).
  */
@@ -60,7 +60,57 @@ object AacFile {
     fun encodeWav(wav: File, out: File, bitrate: Int = 256_000) {
         val w = readHeader(wav)
         val bytesPerFrame = 2 * w.channels
-        val format = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, w.sampleRate, w.channels).apply {
+        BufferedInputStream(FileInputStream(wav), 1 shl 16).use { input ->
+            var toSkip = w.dataOffset
+            while (toSkip > 0) {
+                val k = input.skip(toSkip)
+                if (k <= 0) throw IOException("WAV 讀不到聲音資料")
+                toSkip -= k
+            }
+            var left = w.dataBytes - w.dataBytes % bytesPerFrame
+            val chunk = ByteArray(64 * 1024)
+            encode(w.sampleRate, w.channels, out, bitrate) { buf ->
+                var want = minOf(buf.remaining().toLong(), left, chunk.size.toLong()).toInt()
+                want -= want % bytesPerFrame
+                var n = 0
+                while (n < want) {
+                    val r = input.read(chunk, n, want - n)
+                    if (r < 0) break
+                    n += r
+                }
+                n -= n % bytesPerFrame
+                if (n > 0) {
+                    buf.put(chunk, 0, n)
+                    left -= n
+                }
+                n
+            }
+        }
+    }
+
+    /**
+     * Audio in native memory -> [out] (.m4a): the encoder's input buffers are filled
+     * straight from it (no WAV in between). Blocking (seconds).
+     */
+    fun encodePcm(pcm: Pcm, out: File, bitrate: Int = 256_000) {
+        val total = pcm.frames
+        var from = 0L
+        encode(pcm.rate, 2, out, bitrate) { buf ->
+            // pcmRead writes at the buffer's start; the encoder buffer is cleared, position 0.
+            val frames = (buf.remaining() / 4).coerceAtMost(16_384)
+            if (from >= total || frames <= 0) return@encode 0
+            val dst = buf.slice().order(ByteOrder.LITTLE_ENDIAN)
+            val got = NativeBridge.pcmRead(pcm.handle, from, frames, dst)
+            from += got
+            buf.position(buf.position() + got * 4)
+            got * 4
+        }
+    }
+
+    /** 16-bit PCM from [fill] (bytes put into the buffer, 0 = the end) -> AAC-LC .m4a via a .part file. */
+    private fun encode(sampleRate: Int, channels: Int, out: File, bitrate: Int, fill: (ByteBuffer) -> Int) {
+        val bytesPerFrame = 2 * channels
+        val format = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, channels).apply {
             setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
             setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
             setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 64 * 1024)
@@ -76,64 +126,44 @@ object AacFile {
             val mx = MediaMuxer(tmp.path, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
             muxer = mx
             var track = -1
-            BufferedInputStream(FileInputStream(wav), 1 shl 16).use { input ->
-                var toSkip = w.dataOffset
-                while (toSkip > 0) {
-                    val k = input.skip(toSkip)
-                    if (k <= 0) throw IOException("WAV 讀不到聲音資料")
-                    toSkip -= k
-                }
-                var left = w.dataBytes - w.dataBytes % bytesPerFrame
-                var frames = 0L
-                val chunk = ByteArray(64 * 1024)
-                val info = MediaCodec.BufferInfo()
-                var inputDone = false
-                var outputDone = false
-                while (!outputDone) {
-                    if (!inputDone) {
-                        val i = codec.dequeueInputBuffer(10_000)
-                        if (i >= 0) {
-                            val buf = codec.getInputBuffer(i)!!
-                            buf.clear()
-                            var want = minOf(buf.remaining().toLong(), left, chunk.size.toLong()).toInt()
-                            want -= want % bytesPerFrame
-                            var n = 0
-                            while (n < want) {
-                                val r = input.read(chunk, n, want - n)
-                                if (r < 0) break
-                                n += r
-                            }
-                            n -= n % bytesPerFrame
-                            val pts = frames * 1_000_000L / w.sampleRate
-                            if (n <= 0) {
-                                codec.queueInputBuffer(i, 0, 0, pts, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                                inputDone = true
-                            } else {
-                                buf.put(chunk, 0, n)
-                                codec.queueInputBuffer(i, 0, n, pts, 0)
-                                frames += n / bytesPerFrame
-                                left -= n
-                            }
+            var frames = 0L
+            val info = MediaCodec.BufferInfo()
+            var inputDone = false
+            var outputDone = false
+            while (!outputDone) {
+                if (!inputDone) {
+                    val i = codec.dequeueInputBuffer(10_000)
+                    if (i >= 0) {
+                        val buf = codec.getInputBuffer(i)!!
+                        buf.clear()
+                        val n = fill(buf)
+                        val pts = frames * 1_000_000L / sampleRate
+                        if (n <= 0) {
+                            codec.queueInputBuffer(i, 0, 0, pts, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            inputDone = true
+                        } else {
+                            codec.queueInputBuffer(i, 0, n, pts, 0)
+                            frames += n / bytesPerFrame
                         }
                     }
-                    val o = codec.dequeueOutputBuffer(info, 10_000)
-                    when {
-                        o == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                            track = mx.addTrack(codec.outputFormat)
-                            mx.start()
-                            muxing = true
+                }
+                val o = codec.dequeueOutputBuffer(info, 10_000)
+                when {
+                    o == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        track = mx.addTrack(codec.outputFormat)
+                        mx.start()
+                        muxing = true
+                    }
+                    o >= 0 -> {
+                        val buf = codec.getOutputBuffer(o)!!
+                        if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) info.size = 0
+                        if (info.size > 0 && muxing) {
+                            buf.position(info.offset)
+                            buf.limit(info.offset + info.size)
+                            mx.writeSampleData(track, buf, info)
                         }
-                        o >= 0 -> {
-                            val buf = codec.getOutputBuffer(o)!!
-                            if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) info.size = 0
-                            if (info.size > 0 && muxing) {
-                                buf.position(info.offset)
-                                buf.limit(info.offset + info.size)
-                                mx.writeSampleData(track, buf, info)
-                            }
-                            codec.releaseOutputBuffer(o, false)
-                            if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outputDone = true
-                        }
+                        codec.releaseOutputBuffer(o, false)
+                        if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outputDone = true
                     }
                 }
             }

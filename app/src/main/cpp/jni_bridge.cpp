@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <chrono>
@@ -19,9 +20,13 @@
 #include "WavIO.h"
 #include "DemucsBackend.h"
 #include "OnnxBackend.h"
+#include "Pcm.h"
+#include "Resampler.h"
 #include "Separator.h"
 
 using namespace stemdj;
+using karaoke::P;
+using karaoke::Pcm;
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "StemDJ", __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "StemDJ", __VA_ARGS__)
@@ -42,6 +47,7 @@ struct Native {
     std::string cacheDir;
     std::string qnnPluginPath;  // libonnxruntime_providers_qnn.so in the app's lib dir
     std::atomic<bool> cancel{false};
+    std::string lastError;  // separatePcm's, for lastError()
 };
 
 // Engine ids from Kotlin (Engine.id): 0 = demucs.cpp (the default path below),
@@ -265,6 +271,84 @@ FN(jstring, separate)(JNIEnv* env, jobject, jlong h, jint engine, jstring inWav,
     }
 }
 
+// Blocking (background thread): the song in memory (Pcm) -> its stems as new Pcm handles
+// (drums, bass, other, vocals[, guitar, piano]; the caller frees them). No WAV is written.
+// Null on failure: lastError() says why ("cancelled"...).
+FN(jlongArray, separatePcm)(JNIEnv* env, jobject, jlong h, jint engine, jlong src, jobject listener) {
+    Native* n = N(h);
+    std::lock_guard<std::mutex> g(n->sepMutex);
+    n->cancel = false;
+    n->lastError.clear();
+    Pcm* in = P(src);
+    if (!in || in->frames() < 2) { n->lastError = "沒有聲音"; return nullptr; }
+    const int cores = static_cast<int>(std::thread::hardware_concurrency());
+    SeparateOptions opt;
+    SeparatorBackend* backend = nullptr;
+    if (engine == kEngineOnnx || engine == kEngineNpu) {
+        if (!n->onnx || !n->onnx->isLoaded()) { n->lastError = "model not loaded"; return nullptr; }
+        backend = n->onnx.get();
+        opt.threads = 1;
+    } else {
+        if (!n->demucs || !n->demucs->isLoaded()) { n->lastError = "model not loaded"; return nullptr; }
+        backend = n->demucs.get();
+        const long availMb = memAvailableMb();
+        opt.threads = pickThreads(cores, availMb);
+        n->demucs->setIntraOpThreads(opt.threads > 1 ? 1 : workerCores(cores));
+    }
+    jmethodID onProgress = nullptr;
+    if (listener) onProgress = env->GetMethodID(env->GetObjectClass(listener), "onProgress", "(F)V");
+    float lastSent = -1.0f;
+    auto progress = [&](float p) {
+        if (!onProgress || (p - lastSent < 0.002f && p < 1.0f)) return;  // throttle
+        lastSent = p;
+        env->CallVoidMethod(listener, onProgress, p);
+        if (env->ExceptionCheck()) env->ExceptionClear();
+    };
+    const auto t0 = std::chrono::steady_clock::now();
+    std::vector<jlong> out;
+    try {
+        const int64_t frames = in->frames();
+        std::vector<float> L(static_cast<size_t>(frames)), R(static_cast<size_t>(frames));
+        for (int64_t i = 0; i < frames; ++i) {
+            L[i] = in->data[2 * i] * (1.0f / 32768.0f);
+            R[i] = in->data[2 * i + 1] * (1.0f / 32768.0f);
+        }
+        if (std::abs(in->rate - 44100.0) > 0.5) {
+            L = resample(L.data(), frames, in->rate, 44100.0);
+            R = resample(R.data(), frames, in->rate, 44100.0);
+        }
+        std::unique_ptr<TrackData> t = separate(*backend, L.data(), R.data(), static_cast<int64_t>(std::min(L.size(), R.size())),
+                                                opt, progress, &n->cancel);
+        L = {};
+        R = {};
+        if (!t || t->numStems < 1) { n->lastError = "分軌失敗"; return nullptr; }
+        for (int s = 0; s < t->numStems; ++s) {
+            auto p = std::make_unique<Pcm>();
+            p->rate = t->sampleRate;
+            p->data = std::move(t->pcm[static_cast<size_t>(s)]);
+            p->data.resize(static_cast<size_t>(t->length) * 2);
+            out.push_back(reinterpret_cast<jlong>(p.release()));
+        }
+    } catch (const Cancelled&) {
+        n->lastError = "cancelled";
+    } catch (const std::bad_alloc&) {
+        n->lastError = "out of memory";
+    } catch (const std::exception& e) {
+        n->lastError = e.what();
+    }
+    if (!n->lastError.empty()) {
+        for (jlong p : out) delete P(p);
+        return nullptr;
+    }
+    LOGI("separatePcm: done in %.1f s, %zu stems",
+         std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), out.size());
+    jlongArray r = env->NewLongArray(static_cast<jsize>(out.size()));
+    env->SetLongArrayRegion(r, 0, static_cast<jsize>(out.size()), out.data());
+    return r;
+}
+
+FN(jstring, lastError)(JNIEnv* env, jobject, jlong h) { return jstr(env, N(h)->lastError); }
+
 // Where to cache compiled NPU graphs, and where the QNN skel libraries live
 // (the Hexagon DSP loads them via ADSP_LIBRARY_PATH).
 FN(void, setPaths)(JNIEnv* env, jobject, jlong h, jstring cacheDir, jstring nativeLibDir) {
@@ -392,6 +476,36 @@ FN(jstring, loadStems)(JNIEnv* env, jobject, jlong h, jint deck, jobjectArray pa
     return nullptr;
 }
 
+// A deck from memory: one Pcm per stem (copied; they stay the caller's). No WAV in between.
+FN(jstring, loadStemsPcm)(JNIEnv* env, jobject, jlong h, jint deck, jlongArray pcms) {
+    Native* n = N(h);
+    const int count = std::clamp<int>(env->GetArrayLength(pcms), 1, kMaxStems);
+    std::vector<jlong> hs(static_cast<size_t>(count));
+    env->GetLongArrayRegion(pcms, 0, count, hs.data());
+    auto track = std::make_unique<TrackData>();
+    try {
+        track->numStems = count;
+        for (int s = 0; s < count; ++s) {
+            Pcm* p = P(hs[static_cast<size_t>(s)]);
+            if (!p || p->frames() < 2) return env->NewStringUTF("沒有聲音");
+            if (s == 0) {
+                track->sampleRate = p->rate;
+                track->length = p->frames();
+            } else {
+                if (std::abs(p->rate - track->sampleRate) > 0.5) return env->NewStringUTF("stems have different sample rates");
+                track->length = std::min(track->length, p->frames());
+            }
+            track->pcm[static_cast<size_t>(s)] = p->data;
+        }
+    } catch (const std::bad_alloc&) {
+        return env->NewStringUTF("out of memory");
+    }
+    LOGI("loadStemsPcm: deck %d, %d stems, %lld frames @ %.0f Hz", deck, count, static_cast<long long>(track->length), track->sampleRate);
+    std::lock_guard<std::mutex> g(n->controlMutex);
+    n->player.engine()->deck(deck).loadTrack(std::move(track));
+    return nullptr;
+}
+
 FN(void, collectGarbage)(JNIEnv*, jobject, jlong h) {
     Native* n = N(h);
     std::lock_guard<std::mutex> g(n->controlMutex);
@@ -423,6 +537,25 @@ FN(void, getDeckState)(JNIEnv* env, jobject, jlong h, jint d, jfloatArray out) {
                          dk.currentBpm(), dk.syncFactor(),
                          static_cast<jfloat>(dk.loopStartSec()), static_cast<jfloat>(dk.loopEndSec())};
     env->SetFloatArrayRegion(out, 0, std::min<jsize>(9, env->GetArrayLength(out)), v);
+}
+
+// Beats of audio in memory (a drums stem, or the mix): as analyzeBeats.
+FN(jdoubleArray, analyzeBeatsPcm)(JNIEnv* env, jobject, jlong pcm) {
+    Pcm* p = P(pcm);
+    if (!p || p->frames() < 2) return nullptr;
+    const int64_t n = p->frames();
+    std::vector<float> mono(static_cast<size_t>(n));
+    for (int64_t i = 0; i < n; ++i) mono[i] = (p->data[2 * i] + p->data[2 * i + 1]) * (0.5f / 32768.0f);
+    const stemdj::BeatInfo r = stemdj::trackBeats(mono.data(), n, p->rate);
+    if (r.beats.size() < 4) return nullptr;
+    std::vector<jdouble> v;
+    v.reserve(r.beats.size() + 2);
+    v.push_back(r.downbeat);
+    v.push_back(r.bpm);
+    v.insert(v.end(), r.beats.begin(), r.beats.end());
+    jdoubleArray out = env->NewDoubleArray(static_cast<jsize>(v.size()));
+    if (out) env->SetDoubleArrayRegion(out, 0, static_cast<jsize>(v.size()), v.data());
+    return out;
 }
 
 // Beats of a drums stem: [downbeat, bpm, beat1, beat2, ...] (seconds), or null.

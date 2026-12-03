@@ -95,6 +95,7 @@ add_library(stemdj SHARED
     ${CORE_DIR}/OnnxBackend.cpp
     AudioPlayer.cpp
     jni_bridge.cpp
+    pcm_jni.cpp       # decoded audio in native memory (no temp WAVs)
     mp3_jni.cpp
     sensevoice.cpp    # SenseVoice-Small (lyrics timing): fbank + CTC around ONNX Runtime
     sensevoice_jni.cpp)
