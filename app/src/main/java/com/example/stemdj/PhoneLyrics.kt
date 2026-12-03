@@ -69,6 +69,35 @@ class PhoneLyrics(
         }
     }
 
+    /**
+     * What was sung. One language for the whole song, except lyrics that mix it with
+     * English lines (a Japanese song with an English chorus...): heard in both, and
+     * each LRC line takes the words of its own language — forced to Japanese, the
+     * English comes out as katakana and matches nothing.
+     */
+    private fun listen(wav: File, lines: List<String>, times: List<Long>?, status: (String) -> Unit): List<HeardSegment> {
+        val main = LyricsAligner.language(lines.joinToString(" "))
+        val english = lines.map { LyricsAligner.language(it) == "en" }
+        val mixed = main != null && main != "en" && times != null && times.size == lines.size &&
+            english.count { it } >= 2 && english.count { !it } >= 2
+        val heard = transcribe(wav, main)
+        if (!mixed) return heard
+        status("${asr.label} 再聽英文段落…")
+        val heardEn = transcribe(wav, "en")
+        val starts = times!!.map { it / 1000.0 }
+        // The line sung at t (the LRC line that started last; a little early counts).
+        fun englishAt(t: Double): Boolean {
+            val i = starts.indexOfLast { it <= t + 0.3 }
+            return i >= 0 && english[i]
+        }
+        fun keep(segs: List<HeardSegment>, en: Boolean) = segs.mapNotNull { seg ->
+            val w = seg.words.filter { englishAt(it.start) == en }
+            if (w.isEmpty()) null
+            else HeardSegment(if (w.size == seg.words.size) seg.text else w.joinToString(" ") { it.text }, w)
+        }
+        return (keep(heard, false) + keep(heardEn, true)).sortedBy { it.words.first().start }
+    }
+
     /** Frees the model. */
     fun release() = synchronized(lock) { asr.release() }
 
@@ -113,7 +142,7 @@ class PhoneLyrics(
             }
         }, "LyricsProgress").apply { isDaemon = true; start() }
         val heard = try {
-            transcribe(wav, LyricsAligner.language(lines.joinToString(" ")))
+            listen(wav, lines, times, status)
         } finally {
             listening.set(false)
             ticker.interrupt()
