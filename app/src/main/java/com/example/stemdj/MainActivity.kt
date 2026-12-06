@@ -138,7 +138,13 @@ internal val STEM_COLORS = listOf(
     Color(0xFFE5484D), Color(0xFF3E63DD), Color(0xFF30A46C), Color(0xFFF5A524), Color(0xFF8E4EC6), Color(0xFF12A594),
 )
 
-/** Pads per row: 4 stems in one row, 6 stems in two rows of 3. */
+/** Colour of track [s]: its kind's, guitar 2 a lighter shade of guitar 1. */
+internal fun DeckUi.color(s: Int): Color {
+    val c = STEM_COLORS[kind(s)]
+    return if (split && s == StemRepository.GUITAR + 1) androidx.compose.ui.graphics.lerp(c, Color.White, 0.35f) else c
+}
+
+/** Pads per row: 4 stems in one row, 6 or 7 stems in rows of 3. */
 internal fun padRows(n: Int) = (0 until n).chunked(if (n > 4) 3 else 4)
 
 @Composable
@@ -492,7 +498,7 @@ private fun ExportDialog(index: Int, d: DeckUi, vm: DjViewModel, onDismiss: () -
     val mixLabel = when {
         audible.isEmpty() -> "目前混音（全部靜音中）"
         audible.size == d.stems -> "目前混音（${d.stems} 軌全開）"
-        else -> "目前混音：" + audible.joinToString("+") { STEM_LABELS[it] }
+        else -> "目前混音：" + audible.joinToString("+") { d.label(it) }
     }
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -514,8 +520,8 @@ private fun ExportDialog(index: Int, d: DeckUi, vm: DjViewModel, onDismiss: () -
                         Button(
                             onClick = { vm.export(index, listOf(s)) }, enabled = !busy,
                             modifier = Modifier.weight(1f).height(52.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = STEM_COLORS[s]),
-                        ) { Text(STEM_LABELS[s], maxLines = 1) }
+                            colors = ButtonDefaults.buttonColors(containerColor = d.color(s)),
+                        ) { Text(d.label(s), maxLines = 1) }
                     }
                 }
                 OutlinedButton(onClick = { vm.export(index, (0 until d.stems).toList()) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) {

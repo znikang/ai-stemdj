@@ -147,8 +147,7 @@ class MacClient(private val context: Context) {
             val o = JSONObject(request(mac, "GET", "/jobs/$id"))
             when (o.optString("status")) {
                 "done" -> {
-                    val a = o.getJSONArray("stems")
-                    stems = (0 until a.length()).map { a.getString(it) }
+                    stems = stemNames(o)
                     break
                 }
                 "failed" -> throw IOException("Mac 分軌失敗：" + o.optString("error"))
@@ -184,8 +183,14 @@ class MacClient(private val context: Context) {
         val o = JSONObject(request(mac, "GET", "/jobs/$id"))
         if (o.optString("status") != "done") throw IOException("Mac 還沒分完這首")
         if (karaoke && downloadKaraoke(mac, id, outDir, onStage)) return
+        downloadStems(mac, id, stemNames(o), outDir, onStage)
+    }
+
+    /** The stems of a done job, then guitar1 / guitar2 if the Mac split the guitar (newer Macs). */
+    private fun stemNames(o: JSONObject): List<String> {
         val a = o.getJSONArray("stems")
-        downloadStems(mac, id, (0 until a.length()).map { a.getString(it) }, outDir, onStage)
+        val g = o.optJSONArray("guitars")
+        return (0 until a.length()).map { a.getString(it) } + (0 until (g?.length() ?: 0)).map { g!!.getString(it) }
     }
 
     /**

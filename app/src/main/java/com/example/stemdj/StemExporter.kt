@@ -34,15 +34,16 @@ object StemExporter {
     private const val MP3_KBPS = 320
 
     /** Saves each chosen stem (indices into drums/bass/other/vocals) as its own file. Returns the folder shown to the user. */
-    fun exportStems(context: Context, stems: List<File>, title: String, which: List<Int>, format: ExportFormat): String {
+    fun exportStems(context: Context, stems: List<File>, title: String, which: List<Int>, format: ExportFormat,
+                    labels: List<String> = LABELS): String {
         val song = safeName(title)
         for (i in which) {
             if (format == ExportFormat.WAV) {
-                write(context, song, "$song - ${LABELS[i]}.wav", "audio/wav") { out ->
+                write(context, song, "$song - ${labels[i]}.wav", "audio/wav") { out ->
                     FileInputStream(stems[i]).use { it.copyTo(out, 1 shl 16) }
                 }
             } else {
-                encodeMix(context, song, "$song - ${LABELS[i]}.${format.ext}", listOf(stems[i]), format)
+                encodeMix(context, song, "$song - ${labels[i]}.${format.ext}", listOf(stems[i]), format)
             }
         }
         return folderLabel(context, song)
@@ -53,7 +54,8 @@ object StemExporter {
      * soloed only soloed stems play, otherwise all unmuted ones) into one file.
      * Returns the folder shown to the user, or throws if nothing is audible.
      */
-    fun exportMix(context: Context, stems: List<File>, title: String, muted: List<Boolean>, solo: List<Boolean>, format: ExportFormat): String {
+    fun exportMix(context: Context, stems: List<File>, title: String, muted: List<Boolean>, solo: List<Boolean>, format: ExportFormat,
+                  labels: List<String> = LABELS): String {
         val anySolo = solo.any { it }
         val audible = stems.indices.filter { if (anySolo) solo[it] else !muted[it] }
         val allButVocals = stems.indices.filter { it != 3 }
@@ -63,7 +65,7 @@ object StemExporter {
         val name = when {
             audible.size == stems.size -> "$song - 混音.$ext"
             audible == allButVocals -> "$song - 伴奏.$ext"
-            else -> "$song - " + audible.joinToString("+") { LABELS[it] } + ".$ext"
+            else -> "$song - " + audible.joinToString("+") { labels[it] } + ".$ext"
         }
         encodeMix(context, song, name, audible.map { stems[it] }, format)
         return folderLabel(context, song)

@@ -103,6 +103,22 @@ class StemRepository(private val context: Context) {
                 ?: File(stemDir(key, engine), "$name.m4a")
         }
 
+    /** The Mac's guitar split by panning (guitar1/2), if it came with the stems. */
+    fun guitarFiles(key: String, engine: Engine): List<File>? {
+        if (engine.stems < 6) return null
+        return GUITAR_NAMES.map { name ->
+            STEM_EXTENSIONS.map { File(stemDir(key, engine), "$name.$it") }.firstOrNull { it.isFile && it.length() > 44 }
+                ?: return null
+        }
+    }
+
+    /** What a deck plays: the stems, with the guitar as 吉他1 / 吉他2 when it was split. */
+    fun trackFiles(key: String, engine: Engine): List<File> {
+        val stems = stemFiles(key, engine)
+        val g = guitarFiles(key, engine) ?: return stems
+        return stems.take(GUITAR) + g + stems.drop(GUITAR + 1)
+    }
+
     fun isSeparated(key: String, engine: Engine) =
         stemFiles(key, engine).all { it.isFile && it.length() > 44 }
 
@@ -270,6 +286,9 @@ class StemRepository(private val context: Context) {
         fun statusKey(key: String, engine: Engine) = "$key/${engine.dirName}"
 
         val STEM_NAMES = listOf("drums", "bass", "other", "vocals", "guitar", "piano")
+        /** The guitar stem split in two by the Mac (by panning); in place of "guitar". */
+        val GUITAR_NAMES = listOf("guitar1", "guitar2")
+        const val GUITAR = 4
         /** How stems are kept: AAC (.m4a) at this bit rate, as the Mac sends them too. Older builds: MP3 / WAV. */
         const val BITRATE = 256_000
         val STEM_EXTENSIONS = listOf("m4a", "mp3", "wav")

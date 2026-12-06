@@ -302,8 +302,8 @@ internal fun StemPad(i: Int, s: Int, d: DeckUi, vm: DjViewModel, modifier: Modif
     Box(
         modifier
             .clip(shape)
-            .background(if (on) STEM_COLORS[s] else STEM_COLORS[s].copy(alpha = 0.18f))
-            .border(if (solo) 3.dp else 1.dp, if (solo) Color.White else STEM_COLORS[s].copy(alpha = if (on) 0f else 0.7f), shape)
+            .background(if (on) d.color(s) else d.color(s).copy(alpha = 0.18f))
+            .border(if (solo) 3.dp else 1.dp, if (solo) Color.White else d.color(s).copy(alpha = if (on) 0f else 0.7f), shape)
             .combinedClickable(
                 onClick = { vm.toggleMute(i, s) },
                 onLongClick = {
@@ -313,7 +313,7 @@ internal fun StemPad(i: Int, s: Int, d: DeckUi, vm: DjViewModel, modifier: Modif
             ),
         contentAlignment = Alignment.Center,
     ) {
-        StemIcon(s, if (on) Color(0xFF0F1115) else STEM_COLORS[s], Modifier.size(26.dp))
+        StemIcon(d.kind(s), if (on) Color(0xFF0F1115) else d.color(s), Modifier.size(26.dp))
         // Solo badge in the corner.
         if (solo) Box(
             Modifier.align(Alignment.TopEnd).padding(3.dp).size(16.dp).clip(androidx.compose.foundation.shape.CircleShape)

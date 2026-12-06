@@ -19,7 +19,17 @@ import kotlinx.coroutines.withContext
 enum class DeckStatus { Empty, Separating, Loading, Ready, Error }
 
 /** Number of stems of the loaded track (4 for htdemucs; 6 for Mac-made BS-RoFormer stems later). */
-val DeckUi.stems: Int get() = engine?.stems ?: 4
+val DeckUi.stems: Int get() = (engine?.stems ?: 4) + if (split) 1 else 0
+
+/** Kind of track [s] (its icon and colour: STEM_LABELS order); guitar 1 and 2 are both guitars. */
+fun DeckUi.kind(s: Int): Int = if (split && s > StemRepository.GUITAR) s - 1 else s
+
+/** Name of track [s]. */
+fun DeckUi.label(s: Int): String = when {
+    split && s == StemRepository.GUITAR -> "吉他1"
+    split && s == StemRepository.GUITAR + 1 -> "吉他2"
+    else -> STEM_LABELS.getOrElse(kind(s)) { "" }
+}
 
 data class DeckUi(
     val title: String = "",
@@ -36,8 +46,9 @@ data class DeckUi(
     val duration: Float = 0f,
     val playing: Boolean = false,
     val peak: Float = 0f,
-    val muted: List<Boolean> = List(6) { false },
-    val solo: List<Boolean> = List(6) { false },
+    val muted: List<Boolean> = List(7) { false },
+    val solo: List<Boolean> = List(7) { false },
+    val split: Boolean = false,       // guitar as 吉他1 / 吉他2 (the Mac split it by panning): 7 tracks
     val volume: Float = 1f,
     val tempo: Float = 1f,
     val keylock: Boolean = true,
@@ -534,7 +545,7 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
             if (err != null) updateDeckIf(deck, key) { it.copy(status = DeckStatus.Error, error = err) }
             return
         }
-        for (s in 0 until 6) {
+        for (s in 0 until 7) {
             NativeBridge.setStemMute(h, deck, s, false)
             NativeBridge.setStemSolo(h, deck, s, false)
         }
@@ -542,7 +553,7 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
         NativeBridge.setSync(h, deck, false)
         updateDeckIf(deck, key) {
             it.copy(status = DeckStatus.Ready, mixOnly = true, stemsReady = false, sepRunning = false, stage = "",
-                muted = List(6) { false }, solo = List(6) { false }, tempo = 1f, sync = false,
+                muted = List(7) { false }, solo = List(7) { false }, split = false, tempo = 1f, sync = false,
                 beats = emptyList(), trackBpm = 0f, bpm = 0f)
         }
         // Beats from the full mix meanwhile (SYNC works before the stems exist); then it is freed.
@@ -1082,8 +1093,10 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) {
             val app = getApplication<StemDJApp>()
             // Stems are kept as AAC: decoded straight into memory (all at once) for the load.
+            val files = repo.trackFiles(key, engine)
+            val split = files.size > engine.stems
             val wavs = try {
-                repo.asPcms(repo.stemFiles(key, engine))
+                repo.asPcms(files)
             } catch (e: Throwable) {
                 updateDeck(deck) { it.copy(status = DeckStatus.Error, error = e.message ?: "解碼分軌失敗") }
                 return@launch
@@ -1099,7 +1112,7 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
             val now = _state.value.decks[deck]
             if (now.key != key || now.engine != engine) { drums.close(); return@launch } // user picked another song meanwhile
             if (err == null) {
-                for (s in 0 until 6) {
+                for (s in 0 until 7) {
                     NativeBridge.setStemMute(h, deck, s, false)
                     NativeBridge.setStemSolo(h, deck, s, false)
                 }
@@ -1113,7 +1126,7 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
                     if (resume) NativeBridge.setPlaying(h, deck, true)
                 }
                 updateDeck(deck) {
-                    it.copy(status = DeckStatus.Ready, muted = List(6) { false }, solo = List(6) { false }, tempo = keepTempo,
+                    it.copy(status = DeckStatus.Ready, muted = List(7) { false }, solo = List(7) { false }, split = split, tempo = keepTempo,
                         sync = false, beats = emptyList(), trackBpm = 0f, bpm = 0f,
                         mixOnly = false, stemsReady = false, sepRunning = false, stage = "")
                 }
@@ -1193,11 +1206,12 @@ class DjViewModel(app: Application) : AndroidViewModel(app) {
             val app = getApplication<StemDJApp>()
             var wavs: List<StemRepository.Wav> = emptyList()
             val msg = try {
-                wavs = repo.asWavs(repo.stemFiles(key, engine))  // the exporter reads WAVs
+                wavs = repo.asWavs(repo.trackFiles(key, engine))  // the exporter reads WAVs
                 val files = wavs.map { it.file }
+                val labels = files.indices.map { d.label(it) }
                 val format = Settings.exportFormat(app)
-                val where = if (mix) StemExporter.exportMix(app, files, d.title, d.muted, d.solo, format)
-                            else StemExporter.exportStems(app, files, d.title, which, format)
+                val where = if (mix) StemExporter.exportMix(app, files, d.title, d.muted, d.solo, format, labels)
+                            else StemExporter.exportStems(app, files, d.title, which, format, labels)
                 "已存到 $where"
             } catch (e: Exception) {
                 "匯出失敗：${e.message ?: e.javaClass.simpleName}"

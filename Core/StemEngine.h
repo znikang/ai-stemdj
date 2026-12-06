@@ -21,7 +21,7 @@
 
 namespace stemdj {
 
-constexpr int kMaxStems = 6;  // htdemucs: 4, htdemucs_6s: 6 (+ guitar, piano)
+constexpr int kMaxStems = 7;  // htdemucs: 4; Mac BS-RoFormer: 6, or 7 with the guitar split in two
 constexpr int kNumDecks = 2;
 
 // Stem order follows Demucs: drums, bass, other, vocals.
